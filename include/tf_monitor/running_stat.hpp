@@ -84,6 +84,51 @@ private:
   std::deque<double> window_;
 };
 
+/// 구간(interval) 누적기. 매 보고 주기마다 reset()되어 "그 구간만의" 통계를 낸다.
+/// 짧은 구간(수 초)이므로 sum/sumsq 방식으로 충분(percentile 윈도우 불필요).
+/// 누적 RunningStat(평생 평균)과 달리, 이 값을 plot하면 매 순간 spike가 그대로 보인다.
+class IntervalAcc
+{
+public:
+  void add(double x)
+  {
+    ++n_;
+    sum_ += x;
+    sumsq_ += x * x;
+    min_ = std::min(min_, x);
+    max_ = std::max(max_, x);
+  }
+
+  void reset()
+  {
+    n_ = 0;
+    sum_ = 0.0;
+    sumsq_ = 0.0;
+    min_ = std::numeric_limits<double>::infinity();
+    max_ = -std::numeric_limits<double>::infinity();
+  }
+
+  std::size_t count() const {return n_;}
+  double mean() const {return n_ > 0 ? sum_ / static_cast<double>(n_) : 0.0;}
+  double min() const {return n_ > 0 ? min_ : 0.0;}
+  double max() const {return n_ > 0 ? max_ : 0.0;}
+
+  double stddev() const
+  {
+    if (n_ < 2) {return 0.0;}
+    const double var = (sumsq_ - sum_ * sum_ / static_cast<double>(n_)) /
+      static_cast<double>(n_ - 1);
+    return var > 0.0 ? std::sqrt(var) : 0.0;  // 부동소수 오차로 음수면 0
+  }
+
+private:
+  std::size_t n_ {0};
+  double sum_ {0.0};
+  double sumsq_ {0.0};
+  double min_ {std::numeric_limits<double>::infinity()};
+  double max_ {-std::numeric_limits<double>::infinity()};
+};
+
 }  // namespace tf_monitor
 
 #endif  // TF_MONITOR__RUNNING_STAT_HPP_

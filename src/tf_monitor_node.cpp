@@ -132,13 +132,26 @@ void TfMonitorNode::on_tf(
 
     // rate/jitter는 동적 스트림만. static은 주기가 무의미(latched 1회).
     if (!is_static && s.last_arrival_ns != 0) {
-      s.interarrival_ms.add((t2 - s.last_arrival_ns) / 1e6);
+      const double dt = (t2 - s.last_arrival_ns) / 1e6;
+      s.interarrival_ms.add(dt);
+      s.iv_interarrival.add(dt);
     }
     s.last_arrival_ns = t2;
 
-    if (!latched_backlog && t1 > 0 && t2 > 0) {s.transport_ms.add(transport_ms);}
-    if (!latched_backlog && t0 > 0 && t1 > 0) {s.pub_pipeline_ms.add((t1 - t0) / 1e6);}
-    if (t2 > 0) {s.executor_ms.add((t3 - t2) / 1e6);}
+    if (!latched_backlog && t1 > 0 && t2 > 0) {
+      s.transport_ms.add(transport_ms);
+      s.iv_transport.add(transport_ms);
+    }
+    if (!latched_backlog && t0 > 0 && t1 > 0) {
+      const double pp = (t1 - t0) / 1e6;
+      s.pub_pipeline_ms.add(pp);
+      s.iv_pub_pipeline.add(pp);
+    }
+    if (t2 > 0) {
+      const double ex = (t3 - t2) / 1e6;
+      s.executor_ms.add(ex);
+      s.iv_executor.add(ex);
+    }
   }
 
   if (!latched_backlog && transport_ms != 0.0) {ps.transport_ms.add(transport_ms);}
@@ -252,7 +265,7 @@ void TfMonitorNode::report()
   // DiagnosticArray — 스트림별 status + 충돌 edge는 WARN
   diagnostic_msgs::msg::DiagnosticArray da;
   da.header.stamp = now();
-  for (const auto & [key, s] : streams_) {
+  for (auto & [key, s] : streams_) {
     diagnostic_msgs::msg::DiagnosticStatus st;
     std::string nodename = "(unknown)";
     if (auto pit = pubs_.find(s.gid); pit != pubs_.end()) {nodename = pit->second.node_name;}
@@ -265,6 +278,7 @@ void TfMonitorNode::report()
         diagnostic_msgs::msg::KeyValue p; p.key = k;
         p.value = std::to_string(v); st.values.push_back(p);
       };
+    // ── 누적(cumulative): 시작부터 전체. 장기 추세용. ──
     if (!s.is_static) {
       const double dt = s.interarrival_ms.mean();
       kv("rate_hz", dt > 0.0 ? 1000.0 / dt : 0.0);
@@ -278,11 +292,29 @@ void TfMonitorNode::report()
     kv("pub_pipeline_jitter_ms", s.pub_pipeline_ms.stddev());
     kv("executor_mean_ms", s.executor_ms.mean());
     kv("executor_jitter_ms", s.executor_ms.stddev());
+    // ── 구간(interval): 직전 report 이후만. 이 값을 plot하면 매 순간 spike가 보인다. ──
+    kv("iv_n", static_cast<double>(s.iv_transport.count()));
+    if (!s.is_static) {
+      const double idt = s.iv_interarrival.mean();
+      kv("iv_rate_hz", idt > 0.0 ? 1000.0 / idt : 0.0);
+      kv("iv_rate_jitter_ms", s.iv_interarrival.stddev());
+    }
+    kv("iv_transport_mean_ms", s.iv_transport.mean());
+    kv("iv_transport_max_ms", s.iv_transport.max());      // ← spike 감지 핵심
+    kv("iv_transport_jitter_ms", s.iv_transport.stddev());
+    kv("iv_pub_pipeline_max_ms", s.iv_pub_pipeline.max());
+    kv("iv_executor_max_ms", s.iv_executor.max());
     st.message = s.is_static ? "static" : "dynamic";
     if (conflict) {
       st.message += " | CONFLICT: " + std::to_string(edge_auth[s.edge].size()) + " authorities";
     }
     da.status.push_back(st);
+
+    // 구간 통계 리셋 → 다음 report는 새 구간만 집계
+    s.iv_interarrival.reset();
+    s.iv_transport.reset();
+    s.iv_pub_pipeline.reset();
+    s.iv_executor.reset();
   }
   pub_diag_->publish(da);
 }

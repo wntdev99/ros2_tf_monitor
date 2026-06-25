@@ -54,6 +54,11 @@ struct StreamStat
   RunningStat transport_ms;               // t2 - t1  (mean/stddev=지터/min=오프셋/p95)
   RunningStat pub_pipeline_ms;            // t1 - t0
   RunningStat executor_ms;                // t3 - t2
+  // 구간(interval) 누적기: 매 report마다 reset → plot으로 매 순간 spike 추적용
+  IntervalAcc iv_interarrival;
+  IntervalAcc iv_transport;
+  IntervalAcc iv_pub_pipeline;
+  IntervalAcc iv_executor;
 };
 
 class TfMonitorNode : public rclcpp::Node

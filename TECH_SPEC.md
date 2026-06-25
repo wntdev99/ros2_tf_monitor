@@ -163,6 +163,14 @@ tf_monitor (단일 패키지, rclcpp)
   (SLA YAML 기반 lookup 이상판정은 Phase 2로 이관 — Phase 1은 측정/수집까지)
   - **검증 중 발견·수정**: `/tf_static`의 transient_local **latched 백로그**(구독 전 발행분)는 `t2−t1`이
     수 초로 찍혀 전송지연 통계를 오염시킴 → `source_timestamp < node_start`면 transport/pub 통계에서 제외(count/edge 등록은 유지).
+  - **실 환경 피드백 반영 보강(2026-06-25)**: 집계 단위를 edge → **스트림(GID×edge)** 으로 전환하여
+    같은 edge를 복수 publisher가 낼 때 rate/jitter가 섞이지 않도록 분리. 레이어별(pub/transport/exec)
+    **지터(stddev)·p95** 출력. **시계오프셋 = transport min** 으로 추정(stddev는 오프셋 불변이라 실제 지터 그대로),
+    원격 publisher의 음수 transport(예 −42ms)에서 상수 오프셋과 실제 변동(~1ms)을 분리. static rate 산출 제외.
+    충돌(R5)은 별도 `[conflicts]` 섹션에 당사자(노드명+GID+오프셋·로컬/원격 추정) 명시.
+  - **장기 모니터링 보강**: 누적 통계(평생 평균, 추세용)는 spike가 묻히므로, DiagnosticArray에
+    **구간(interval) 지표**(`iv_rate_hz`, `iv_transport_max_ms`, `iv_*_jitter` 등)를 추가. 매 report마다 리셋되어
+    "그 구간만의" 값을 내보냄 → PlotJuggler/rqt_plot으로 매 순간 spike 추적 가능. 누적+구간 동시 제공.
 - **Phase 2 (Graph + Lookup)**: 트리 예외 감지, lookup SLA 합성 판정
 - **Phase 3 (Transport)**: OS 소켓 진단 → (stats 검증 후) Zenoh admin space
 - **Phase 4 (Report/T1·T2)**: DiagnosticArray, 그래프 시각화, exporter
