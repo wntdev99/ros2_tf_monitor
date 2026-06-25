@@ -11,12 +11,16 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "rclcpp/rclcpp.hpp"
 #include "rmw/types.h"
+#include "tf2/buffer_core.h"
 #include "tf2_msgs/msg/tf_message.hpp"
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 
@@ -59,6 +63,11 @@ struct StreamStat
   IntervalAcc iv_transport;
   IntervalAcc iv_pub_pipeline;
   IntervalAcc iv_executor;
+  // 값 유효성(Phase 2 R5)
+  uint64_t invalid_count {0};   // NaN/Inf translation·rotation
+  uint64_t denorm_count {0};    // 비정규화 쿼터니언(|q|≠1)
+  uint64_t future_count {0};    // header.stamp가 수신시각보다 미래
+  double max_future_ms {0.0};
 };
 
 class TfMonitorNode : public rclcpp::Node
@@ -70,6 +79,8 @@ private:
   void on_tf(const tf2_msgs::msg::TFMessage & msg, const rclcpp::MessageInfo & info, bool is_static);
   void refresh_gid_map();
   void report();
+  void analyze_graph(std::ostringstream & oss);                                    // R5 트리 예외
+  void check_lookups(std::ostringstream & oss, diagnostic_msgs::msg::DiagnosticArray & da);  // R6 lookup SLA
 
   static std::string gid_to_hex(const rmw_gid_t & gid);
   static std::string gid_to_hex(const std::array<uint8_t, RMW_GID_STORAGE_SIZE> & gid);
@@ -91,6 +102,14 @@ private:
   std::unordered_map<std::string, PublisherStat> pubs_;   // key: gid_hex
   std::map<std::string, StreamStat> streams_;             // key: "gid|parent->child"
   std::unordered_map<std::string, std::string> gid_node_; // gid_hex -> node name
+
+  // Phase 2: TF 트리 버퍼 + lookup SLA
+  tf2::BufferCore buffer_;                                // 수신 transform을 직접 적재
+  // 모니터링할 lookup 목록: (target, source, expected_staleness_ms)
+  std::vector<std::tuple<std::string, std::string, double>> lookups_;
+  double quat_tol_ {0.01};                                // 쿼터니언 정규화 허용오차
+  double future_tol_ms_ {100.0};                          // 미래시각 허용오차
+  double stale_warn_ms_ {500.0};                          // expected 미지정 시 staleness 경고 기준
 
   // 파라미터
   std::string tf_topic_;

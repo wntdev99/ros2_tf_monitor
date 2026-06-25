@@ -171,7 +171,15 @@ tf_monitor (단일 패키지, rclcpp)
   - **장기 모니터링 보강**: 누적 통계(평생 평균, 추세용)는 spike가 묻히므로, DiagnosticArray에
     **구간(interval) 지표**(`iv_rate_hz`, `iv_transport_max_ms`, `iv_*_jitter` 등)를 추가. 매 report마다 리셋되어
     "그 구간만의" 값을 내보냄 → PlotJuggler/rqt_plot으로 매 순간 spike 추적 가능. 누적+구간 동시 제공.
-- **Phase 2 (Graph + Lookup)**: 트리 예외 감지, lookup SLA 합성 판정
+- **Phase 2 (Graph + Lookup)**: ✅ **구현·검증 완료(2026-06-25)**.
+  - tf2 `BufferCore`에 수신 transform 직접 적재(유효한 것만).
+  - **그래프 예외(R5)**: 다중 루트(forest/끊김), 다중 부모(트리 위반), 사이클(DFS back-edge),
+    값 유효성(NaN/Inf, 비정규화 쿼터니언, 미래시각) — `streams_` 기반이라 tf2 내부 선택과 독립.
+  - **lookup SLA(R6)**: 파라미터 `lookups`("target:source[:expected_ms]")로 지정. 매 report마다
+    lookup 수행 → **계산시간(compute, 로컬 CPU)** 과 **staleness(now−데이터시각)** 를 분리 측정,
+    expected 초과 시 STALE, 변환 불가 시 BROKEN(tf2 사유 포함). 텍스트+DiagnosticArray 양쪽 출력.
+  - 검증: map→odom→base_link→camera(static) 체인에서 compute(us)/staleness 분리 확인,
+    다중 부모(base_link←odom,world)·다중 루트 감지, 존재하지 않는 frame BROKEN 처리 확인.
 - **Phase 3 (Transport)**: OS 소켓 진단 → (stats 검증 후) Zenoh admin space
 - **Phase 4 (Report/T1·T2)**: DiagnosticArray, 그래프 시각화, exporter
 

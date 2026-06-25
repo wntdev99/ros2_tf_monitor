@@ -8,9 +8,13 @@
 #include <cstdio>
 #include <functional>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "tf2/exceptions.h"
+#include "tf2/time.h"
 
 namespace tf_monitor
 {
@@ -32,6 +36,29 @@ TfMonitorNode::TfMonitorNode(const rclcpp::NodeOptions & options)
   window_size_ = static_cast<std::size_t>(declare_parameter<int>("window_size", 512));
   sample_rate_ = declare_parameter<int>("sample_rate", 1);
   if (sample_rate_ < 1) {sample_rate_ = 1;}
+
+  // Phase 2: lookup SLA 목록 "target:source[:expected_ms]"
+  quat_tol_ = declare_parameter<double>("quat_tolerance", 0.01);
+  future_tol_ms_ = declare_parameter<double>("future_tolerance_ms", 100.0);
+  stale_warn_ms_ = declare_parameter<double>("stale_warn_ms", 500.0);
+  const auto lk = declare_parameter<std::vector<std::string>>(
+    "lookups", std::vector<std::string>{});
+  for (const auto & spec : lk) {
+    const auto p1 = spec.find(':');
+    if (p1 == std::string::npos) {
+      RCLCPP_WARN(get_logger(), "lookup 형식 오류(무시): %s", spec.c_str());
+      continue;
+    }
+    const auto p2 = spec.find(':', p1 + 1);
+    const std::string target = spec.substr(0, p1);
+    const std::string source = (p2 == std::string::npos)
+      ? spec.substr(p1 + 1) : spec.substr(p1 + 1, p2 - p1 - 1);
+    double expected = 0.0;
+    if (p2 != std::string::npos) {
+      try {expected = std::stod(spec.substr(p2 + 1));} catch (...) {expected = 0.0;}
+    }
+    lookups_.emplace_back(target, source, expected);
+  }
 
   // /tf : 실측 QoS (RELIABLE / KEEP_LAST(100) / VOLATILE)
   auto tf_qos = rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(qos_depth_)))
@@ -129,6 +156,36 @@ void TfMonitorNode::on_tf(
     s.is_static = is_static;
     ++s.count;
     ps.edges.insert(edge);
+
+    // 값 유효성 검사 (R5) + tf2 버퍼 적재
+    const auto & tr = tf.transform;
+    const bool finite =
+      std::isfinite(tr.translation.x) && std::isfinite(tr.translation.y) &&
+      std::isfinite(tr.translation.z) && std::isfinite(tr.rotation.x) &&
+      std::isfinite(tr.rotation.y) && std::isfinite(tr.rotation.z) &&
+      std::isfinite(tr.rotation.w);
+    if (!finite) {
+      ++s.invalid_count;
+    } else {
+      const double qn = std::sqrt(
+        tr.rotation.x * tr.rotation.x + tr.rotation.y * tr.rotation.y +
+        tr.rotation.z * tr.rotation.z + tr.rotation.w * tr.rotation.w);
+      if (std::abs(qn - 1.0) > quat_tol_) {++s.denorm_count;}
+      // 유한한 transform만 버퍼에 적재 (lookup·트리 구성에 사용)
+      try {
+        buffer_.setTransform(tf, ps.node_name, is_static);
+      } catch (const tf2::TransformException &) {
+        // 빈 frame_id, self-transform 등 → 무시(그래프 분석은 streams_로 별도 수행)
+      }
+    }
+    // 미래시각(header.stamp가 수신 시각보다 미래)
+    if (t0 > 0 && t3 > 0) {
+      const double future_ms = (t0 - t3) / 1e6;
+      if (future_ms > future_tol_ms_) {
+        ++s.future_count;
+        s.max_future_ms = std::max(s.max_future_ms, future_ms);
+      }
+    }
 
     // rate/jitter는 동적 스트림만. static은 주기가 무의미(latched 1회).
     if (!is_static && s.last_arrival_ns != 0) {
@@ -260,7 +317,9 @@ void TfMonitorNode::report()
       oss << lb;
     }
   }
-  RCLCPP_INFO(get_logger(), "%s", oss.str().c_str());
+
+  // [graph] 트리 예외 (R5) + 값 유효성 경고
+  analyze_graph(oss);
 
   // DiagnosticArray — 스트림별 status + 충돌 edge는 WARN
   diagnostic_msgs::msg::DiagnosticArray da;
@@ -316,7 +375,142 @@ void TfMonitorNode::report()
     s.iv_pub_pipeline.reset();
     s.iv_executor.reset();
   }
+
+  // [lookups] lookup SLA (R6) — 텍스트 + DiagnosticArray 양쪽에 기록
+  check_lookups(oss, da);
+
+  RCLCPP_INFO(get_logger(), "%s", oss.str().c_str());
   pub_diag_->publish(da);
+}
+
+void TfMonitorNode::analyze_graph(std::ostringstream & oss)
+{
+  // streams_ 의 edge들로 트리 구조 구성 (parent->child)
+  std::map<std::string, std::set<std::string>> child_parents;  // child -> {parent}
+  std::map<std::string, std::set<std::string>> children;       // parent -> {child} (사이클용)
+  std::set<std::string> frames, has_parent;
+  for (const auto & [key, s] : streams_) {
+    const auto pos = s.edge.find("->");
+    if (pos == std::string::npos) {continue;}
+    const std::string parent = s.edge.substr(0, pos);
+    const std::string child = s.edge.substr(pos + 2);
+    child_parents[child].insert(parent);
+    children[parent].insert(child);
+    frames.insert(parent);
+    frames.insert(child);
+    has_parent.insert(child);
+  }
+
+  std::vector<std::string> roots;
+  for (const auto & f : frames) {
+    if (has_parent.find(f) == has_parent.end()) {roots.push_back(f);}
+  }
+
+  oss << "[graph] frames=" << frames.size() << " roots=" << roots.size() << "\n";
+  for (const auto & r : roots) {oss << "    root: " << r << "\n";}
+  if (roots.size() > 1) {
+    oss << "    [WARN] 루트 2개 이상 → 트리 분리(forest)/끊김 의심\n";
+  } else if (roots.empty() && !frames.empty()) {
+    oss << "    [WARN] 루트 없음 → 사이클 의심\n";
+  }
+
+  // 다중 부모: 한 child에 parent가 2개 이상 (TF 트리 위반)
+  for (const auto & [child, parents] : child_parents) {
+    if (parents.size() > 1) {
+      oss << "    [WARN] 다중 부모: " << child << " <- ";
+      for (const auto & p : parents) {oss << p << " ";}
+      oss << "(TF 트리 위반)\n";
+    }
+  }
+
+  // 사이클 탐지 (DFS, back-edge)
+  std::map<std::string, int> color;  // 0=미방문 1=스택 2=완료
+  std::function<bool(const std::string &)> dfs =
+    [&](const std::string & u) -> bool {
+      color[u] = 1;
+      auto it = children.find(u);
+      if (it != children.end()) {
+        for (const auto & v : it->second) {
+          if (color[v] == 1) {
+            oss << "    [WARN] 사이클 감지: " << u << " -> " << v << "\n";
+            return true;
+          }
+          if (color[v] == 0 && dfs(v)) {return true;}
+        }
+      }
+      color[u] = 2;
+      return false;
+    };
+  for (const auto & f : frames) {
+    if (color[f] == 0 && dfs(f)) {break;}
+  }
+
+  // 값 유효성 경고 (NaN/Inf, 비정규화 쿼터니언, 미래시각)
+  for (const auto & [key, s] : streams_) {
+    if (s.invalid_count == 0 && s.denorm_count == 0 && s.future_count == 0) {continue;}
+    char buf[384];
+    std::snprintf(
+      buf, sizeof(buf),
+      "    [WARN] %s : nan/inf=%lu denorm_quat=%lu future=%lu(max %.1fms)\n",
+      s.edge.c_str(),
+      static_cast<unsigned long>(s.invalid_count),
+      static_cast<unsigned long>(s.denorm_count),
+      static_cast<unsigned long>(s.future_count), s.max_future_ms);
+    oss << buf;
+  }
+}
+
+void TfMonitorNode::check_lookups(
+  std::ostringstream & oss, diagnostic_msgs::msg::DiagnosticArray & da)
+{
+  if (lookups_.empty()) {return;}
+  oss << "[lookups] compute=계산시간(로컬) staleness=now-데이터시각\n";
+  const int64_t now_ns = system_clock_.now().nanoseconds();
+
+  for (const auto & [target, source, expected] : lookups_) {
+    diagnostic_msgs::msg::DiagnosticStatus st;
+    st.name = "tf_monitor/lookup/" + target + "<-" + source;
+    st.hardware_id = "lookup";
+    auto kv = [&st](const std::string & k, double v) {
+        diagnostic_msgs::msg::KeyValue p; p.key = k;
+        p.value = std::to_string(v); st.values.push_back(p);
+      };
+
+    double compute_us = 0.0;
+    double staleness_ms = -1.0;
+    std::string status;
+    try {
+      const auto c0 = std::chrono::steady_clock::now();
+      const auto tfs = buffer_.lookupTransform(target, source, tf2::TimePointZero);
+      const auto c1 = std::chrono::steady_clock::now();
+      compute_us = std::chrono::duration<double, std::micro>(c1 - c0).count();
+
+      const int64_t stamp_ns = rclcpp::Time(tfs.header.stamp).nanoseconds();
+      // stamp==0 이면 static-only 체인 → staleness 무의미(0 처리)
+      staleness_ms = (stamp_ns == 0) ? 0.0 : (now_ns - stamp_ns) / 1e6;
+      const double limit = expected > 0.0 ? expected : stale_warn_ms_;
+      const bool stale = staleness_ms > limit;
+      status = stale ? "STALE" : "OK";
+      st.level = stale ? diagnostic_msgs::msg::DiagnosticStatus::WARN
+        : diagnostic_msgs::msg::DiagnosticStatus::OK;
+    } catch (const tf2::TransformException & e) {
+      status = std::string("BROKEN(") + e.what() + ")";
+      st.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+    }
+
+    char buf[512];
+    std::snprintf(
+      buf, sizeof(buf),
+      "  %-20s <- %-20s compute=%.1fus staleness=%.2fms exp=%.1fms [%s]\n",
+      target.c_str(), source.c_str(), compute_us, staleness_ms, expected, status.c_str());
+    oss << buf;
+
+    kv("compute_us", compute_us);
+    kv("staleness_ms", staleness_ms);
+    kv("expected_ms", expected);
+    st.message = status;
+    da.status.push_back(st);
+  }
 }
 
 std::string TfMonitorNode::gid_to_hex(const rmw_gid_t & gid)

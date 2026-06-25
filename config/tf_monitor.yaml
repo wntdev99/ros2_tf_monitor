@@ -8,3 +8,13 @@ tf_monitor:
     report_period_sec: 2.0      # 리포트 주기
     window_size: 512            # 퍼센타일/지터 롤링 윈도우 크기
     sample_rate: 1              # 오버헤드 가드: N개당 1개 처리 (고주파 시 상향)
+
+    # ── Phase 2: 그래프 예외 + lookup SLA ──
+    quat_tolerance: 0.01        # 쿼터니언 정규화 허용오차(|q|≠1 감지)
+    future_tolerance_ms: 100.0  # header.stamp가 수신시각보다 이만큼 미래면 경고
+    stale_warn_ms: 500.0        # lookup expected 미지정 시 staleness 경고 기준
+    # 모니터링할 lookup 목록: "target:source[:expected_staleness_ms]"
+    # expected 초과 staleness=STALE, 변환 불가=BROKEN
+    lookups:
+      - "map:base_link:300.0"
+      - "map:camera_link:300.0"

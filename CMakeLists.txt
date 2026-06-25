@@ -10,6 +10,7 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(tf2 REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
@@ -23,6 +24,7 @@ target_include_directories(tf_monitor_node PUBLIC
   $<INSTALL_INTERFACE:include>)
 ament_target_dependencies(tf_monitor_node
   rclcpp
+  tf2
   tf2_msgs
   geometry_msgs
   diagnostic_msgs
