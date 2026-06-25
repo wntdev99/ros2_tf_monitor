@@ -148,6 +148,7 @@ private:
   double spike_warn_ms_ {50.0};                           // 레이어 지연 spike 임계(이상 이벤트 발행)
   double rate_low_tol_ {0.2};                             // rate < expected*(1-tol)면 RATE_LOW
   uint64_t anomaly_total_ {0};                            // 시작 이후 이상 이벤트 누적
+  bool verbose_ {false};                                  // true면 매 주기 전체 텍스트 표 콘솔 출력
 
   // 파라미터
   std::string tf_topic_;

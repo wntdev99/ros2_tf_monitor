@@ -73,6 +73,7 @@ TfMonitorNode::TfMonitorNode(const rclcpp::NodeOptions & options)
   // 판정용: 기대 발행율 "parent->child:hz", spike 임계, rate 허용오차
   spike_warn_ms_ = declare_parameter<double>("spike_warn_ms", 50.0);
   rate_low_tol_ = declare_parameter<double>("rate_low_tol", 0.2);
+  verbose_ = declare_parameter<bool>("verbose", false);
   const auto er = declare_parameter<std::vector<std::string>>(
     "expected_rates", std::vector<std::string>{});
   for (const auto & spec : er) {
@@ -533,14 +534,24 @@ void TfMonitorNode::report()
   }
   da.status.push_back(sum_st);
 
-  oss << "[summary] " << sm.summary;
-  if (!sm.active_code_names.empty()) {
-    oss << " | codes=";
-    for (const auto & nm : sm.active_code_names) {oss << nm << " ";}
+  // 콘솔 출력: verbose면 전체 표, 아니면 문제(WARN/ERROR) 시에만 한 줄.
+  // 진단 데이터는 /tf_monitor/{report,summary,events} 토픽으로 나가므로 평상시 콘솔은 조용히 둔다.
+  if (verbose_) {
+    oss << "[summary] " << sm.summary;
+    if (!sm.active_code_names.empty()) {
+      oss << " | codes=";
+      for (const auto & nm : sm.active_code_names) {oss << nm << " ";}
+    }
+    oss << "\n";
+    RCLCPP_INFO(get_logger(), "%s", oss.str().c_str());
+  } else if (sm.level != Codes::LEVEL_OK) {
+    std::string codes;
+    for (const auto & nm : sm.active_code_names) {codes += nm + " ";}
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 5000,
+      "tf_monitor %s | codes=%s", sm.summary.c_str(), codes.c_str());
   }
-  oss << "\n";
 
-  RCLCPP_INFO(get_logger(), "%s", oss.str().c_str());
   pub_report_->publish(rep);
   pub_summary_->publish(sm);
   pub_diag_->publish(da);
