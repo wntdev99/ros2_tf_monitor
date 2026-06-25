@@ -3,7 +3,7 @@
 > ROS 2 Jazzy + **rmw_zenoh_cpp** 환경에서 `/tf`·`/tf_static`의 발행 속도, 다계층 지연,
 > 버퍼/전송 병목, TF 트리 예외, lookup SLA 위반을 모니터링하는 진단 패키지.
 
-- **상태**: 설계(Design) — 구현 착수 전
+- **상태**: Phase 1~4 구현·로컬 검증 완료(2026-06-25). 실 환경(`.202`) 통합 검증 대기
 - **작성일**: 2026-06-25
 - **대상 배포판**: ROS 2 Jazzy
 - **RMW**: `rmw_zenoh_cpp` (이 패키지는 Zenoh 전용 메커니즘에 의존함)
@@ -139,10 +139,16 @@ w_tf_monitor (rclcpp)
 - 퍼센타일: 롤링 윈도우(설정 가능) 기반 p50/p95/p99
 - 지터: inter-arrival 표준편차
 
-### 인터페이스(초안)
-- 입력: `/tf`(BEST_EFFORT or RELIABLE, depth 설정), `/tf_static`(TRANSIENT_LOCAL+RELIABLE)
-- 출력 토픽: `/tf_monitor/stats`(자체 msg), `/diagnostics`(DiagnosticArray)
-- 파라미터: SLA YAML 경로, 샘플링 비율, 윈도우 크기, transport 진단 on/off, admin space 활성
+### 인터페이스 (구현됨)
+- 입력: `/tf`(RELIABLE/KEEP_LAST(100)/VOLATILE), `/tf_static`(TRANSIENT_LOCAL+RELIABLE)
+- 출력 토픽:
+  - `/tf_monitor/report` (`w_tf_monitor_msgs/TfMonitorReport`) — 주기 종합(summary+streams[]+lookups[]+sockets[]), 녹화·plot용
+  - `/tf_monitor/summary` (`TfMonitorSummary`) — level+active_codes 비트마스크+카운트, 외부 한눈에
+  - `/tf_monitor/events` (`TfAnomalyEvent`) — spike 시 산발, 사후 분석용
+  - `/diagnostics` (`DiagnosticArray`) — rqt_robot_monitor 호환(스트림 OK/WARN + SUMMARY)
+- 파라미터: `verbose`, `report_period_sec`, `sample_rate`, `window_size`, `spike_warn_ms`,
+  `rate_low_tol`, `expected_rates`, `lookups`, `transport_diag`, `queue_warn_bytes` 등 (README 참고)
+- 콘솔: 기본(`verbose:false`)은 토픽으로만 진단, 콘솔은 문제 시 1줄(5s throttle). `verbose:true`면 전체 표.
 
 ---
 
@@ -192,7 +198,23 @@ w_tf_monitor (rclcpp)
   - 라우터가 `.202` 로컬이라 stats feature 없이도 노드↔라우터·라우터↔`.201` 링크를 한 호스트에서 관측.
   - 검증: 로컬 rmw_zenohd에 연결된 8개 소켓에서 프로세스명/loopback=로컬/RecvQ·SendQ/RTT 정상 추출.
   - (Zenoh admin space 토폴로지 쿼리는 후속 — 현재 소켓 레벨로 R7 핵심 충족)
-- **Phase 4 (Report/T1·T2)**: DiagnosticArray, 그래프 시각화, exporter
+- **Phase 4 (Report/판정/영속화)**: ✅ **구현·검증 완료(2026-06-25)**.
+  - 인터페이스 패키지 `w_tf_monitor_msgs` 도입(패키지 그룹화). 숫자 필드 메시지 3종 발행.
+  - **에러코드 판정**: 스트림/lookup/소켓/그래프의 모든 예외를 `active_codes` 비트마스크 + `SUMMARY`(level/카운트)로 환원.
+  - **이상 이벤트**: spike 시 `TfAnomalyEvent`로 {주범 레이어 + 3분해 + 소켓 큐/RTT/retrans + 대역폭}을 한 레코드로.
+  - **신규 측정**: `total_ms`(t3−t0 end-to-end), `bandwidth_bps`, `expected_hz` 대비 `RATE_LOW`.
+  - **영속화**: 숫자 필드라 `ros2 bag record /tf_monitor/*` → PlotJuggler replay로 사후 분석(운영 절차는 README).
+  - 검증: `/tf_monitor/summary` 와이어 수신(AUTHORITY_CONFLICT/level), 이상 이벤트가 34ms total을 executor 레이어로 정확 귀속.
+  - 남음(T2, 선택): TF 그래프 DOT 시각화, Prometheus/CSV exporter, Zenoh admin space 토폴로지.
+
+### 디버깅 요구(운영 관점) 대응
+
+| 요구 | 대응 |
+|---|---|
+| 1. 오래 켜두고 정해진 hz/지연 추종 | `rate_hz vs expected_hz`(RATE_LOW), 레이어별 mean + `total_ms`(합) |
+| 2. 순간 spike·어느 레이어·관련 병목 전부 | `iv_*_max`(구간 최대) + `TfAnomalyEvent`(주범+3분해+소켓 큐/RTT/retrans+대역폭) |
+| 3. error_code로 한눈에 | `active_codes` 비트마스크 + `TfMonitorSummary`(level/names/counts) |
+| 4. 안 보고 있어도 나중에 | 숫자 필드 메시지 → rosbag 녹화 → PlotJuggler replay (README 가이드) |
 
 ---
 
@@ -201,8 +223,9 @@ w_tf_monitor (rclcpp)
 - [x] rmw_zenoh 번들 zenohd의 `stats` feature 활성 여부 확인 → **미컴파일 확정**(2026-06-25)
 - [x] Zenoh admin space 활성 여부 → **활성 확정**(read 권한). 라우터가 `.202` 로컬이므로 loopback 쿼리 → 권한/네트워크 이슈 없음
 - [x] /tf 실제 QoS → RELIABLE/KEEP_LAST(100)/VOLATILE 확정. publisher 2개(robot_state_publisher, GID 상이)
-- [ ] rmw_zenohd 프로세스 소켓을 모니터가 `/proc/<pid>/net/tcp` 또는 `ss`로 읽을 때 권한(동일 사용자/CAP) 확인
+- [x] rclcpp MessageInfo `source_timestamp`/`received_timestamp`/`publisher_gid`/seq 접근 → 구현·검증 완료
+- [x] 소켓 진단 권한 → 로컬 동일 사용자 실행 시 `ss -tinpH`로 프로세스/큐/RTT 정상 추출(검증). 컨테이너 분리 시 `/proc`·netns 공유 확인 필요
 - [x] 두 robot_state_publisher → **정상 설계 확정**: 머신별 독립 ros2_control(로봇팔 / 스워브 드라이브)이
       각자 robot_description 로드 → 겹치지 않는 서브트리 발행. 충돌 판정은 edge 단위로 한정
-- [ ] /tf 실제 QoS(현장 publisher들의 reliability/depth) 조사
-- [ ] rclcpp에서 MessageInfo의 `source_timestamp`/`publisher_gid` 접근 경로 코드 확인
+- [ ] **실 환경(`.202`) 통합 검증**: 실제 로봇 트래픽으로 R1~R7 + 요구 1~4 동작 + 다른 머신에서 plot 시 msgs 설치/타입해시 일치 확인
+- [ ] **운영 점검**: 실측에서 드러난 두 RSP의 전체 frame 중복 발행(auth=2) 원인, `.201` 시계 오프셋(~42ms) 동기 상태
