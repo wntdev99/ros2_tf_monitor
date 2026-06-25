@@ -81,6 +81,7 @@ private:
   void report();
   void analyze_graph(std::ostringstream & oss);                                    // R5 트리 예외
   void check_lookups(std::ostringstream & oss, diagnostic_msgs::msg::DiagnosticArray & da);  // R6 lookup SLA
+  void check_transport(std::ostringstream & oss, diagnostic_msgs::msg::DiagnosticArray & da); // R7 소켓 진단
 
   static std::string gid_to_hex(const rmw_gid_t & gid);
   static std::string gid_to_hex(const std::array<uint8_t, RMW_GID_STORAGE_SIZE> & gid);
@@ -110,6 +111,11 @@ private:
   double quat_tol_ {0.01};                                // 쿼터니언 정규화 허용오차
   double future_tol_ms_ {100.0};                          // 미래시각 허용오차
   double stale_warn_ms_ {500.0};                          // expected 미지정 시 staleness 경고 기준
+
+  // Phase 3: Transport(소켓) 진단
+  bool transport_diag_ {true};                            // ss 기반 소켓 진단 on/off
+  int router_port_ {7447};                                // Zenoh 라우터 포트
+  long queue_warn_bytes_ {4096};                          // Send-Q/Recv-Q 경고 기준(바이트)
 
   // 파라미터
   std::string tf_topic_;

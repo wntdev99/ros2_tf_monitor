@@ -18,3 +18,8 @@ tf_monitor:
     lookups:
       - "map:base_link:300.0"
       - "map:camera_link:300.0"
+
+    # ── Phase 3: Transport(소켓) 진단 ──
+    transport_diag: true        # ss 기반 소켓 진단 on/off (라우터와 동일 호스트에서 실행 시 유효)
+    router_port: 7447           # Zenoh 라우터 포트
+    queue_warn_bytes: 4096      # Send-Q/Recv-Q 가 이 값 초과 시 적체 경고

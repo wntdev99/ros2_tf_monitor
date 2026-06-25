@@ -180,7 +180,13 @@ tf_monitor (단일 패키지, rclcpp)
     expected 초과 시 STALE, 변환 불가 시 BROKEN(tf2 사유 포함). 텍스트+DiagnosticArray 양쪽 출력.
   - 검증: map→odom→base_link→camera(static) 체인에서 compute(us)/staleness 분리 확인,
     다중 부모(base_link←odom,world)·다중 루트 감지, 존재하지 않는 frame BROKEN 처리 확인.
-- **Phase 3 (Transport)**: OS 소켓 진단 → (stats 검증 후) Zenoh admin space
+- **Phase 3 (Transport)**: ✅ **구현·검증 완료(2026-06-25)**.
+  - `ss -tinpH state established`로 라우터 포트(:7447) 관련 소켓 조회·파싱(State 컬럼 생략 자동 감지).
+  - 소켓별 **Send-Q/Recv-Q(커널 큐=버퍼 신호)·RTT·retrans·소유 프로세스(노드)·로컬/원격(peer IP)** 추출.
+  - 큐가 `queue_warn_bytes` 초과 시 적체 경고. 텍스트+DiagnosticArray(`recv_q_bytes`,`send_q_bytes`,`rtt_ms`,`retrans_total`) 출력.
+  - 라우터가 `.202` 로컬이라 stats feature 없이도 노드↔라우터·라우터↔`.201` 링크를 한 호스트에서 관측.
+  - 검증: 로컬 rmw_zenohd에 연결된 8개 소켓에서 프로세스명/loopback=로컬/RecvQ·SendQ/RTT 정상 추출.
+  - (Zenoh admin space 토폴로지 쿼리는 후속 — 현재 소켓 레벨로 R7 핵심 충족)
 - **Phase 4 (Report/T1·T2)**: DiagnosticArray, 그래프 시각화, exporter
 
 ---

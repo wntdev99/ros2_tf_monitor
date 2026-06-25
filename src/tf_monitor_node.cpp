@@ -3,9 +3,12 @@
 
 #include "tf_monitor/tf_monitor_node.hpp"
 
+#include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <iomanip>
 #include <set>
@@ -59,6 +62,11 @@ TfMonitorNode::TfMonitorNode(const rclcpp::NodeOptions & options)
     }
     lookups_.emplace_back(target, source, expected);
   }
+
+  // Phase 3: Transport 진단
+  transport_diag_ = declare_parameter<bool>("transport_diag", true);
+  router_port_ = declare_parameter<int>("router_port", 7447);
+  queue_warn_bytes_ = declare_parameter<int>("queue_warn_bytes", 4096);
 
   // /tf : 실측 QoS (RELIABLE / KEEP_LAST(100) / VOLATILE)
   auto tf_qos = rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(qos_depth_)))
@@ -379,6 +387,9 @@ void TfMonitorNode::report()
   // [lookups] lookup SLA (R6) — 텍스트 + DiagnosticArray 양쪽에 기록
   check_lookups(oss, da);
 
+  // [transport] 소켓 진단 (R7) — Send-Q/Recv-Q·RTT·retrans·로컬/원격
+  if (transport_diag_) {check_transport(oss, da);}
+
   RCLCPP_INFO(get_logger(), "%s", oss.str().c_str());
   pub_diag_->publish(da);
 }
@@ -509,6 +520,143 @@ void TfMonitorNode::check_lookups(
     kv("staleness_ms", staleness_ms);
     kv("expected_ms", expected);
     st.message = status;
+    da.status.push_back(st);
+  }
+}
+
+void TfMonitorNode::check_transport(
+  std::ostringstream & oss, diagnostic_msgs::msg::DiagnosticArray & da)
+{
+  // ss로 라우터 포트 관련 established 소켓 조회 (Send-Q/Recv-Q/rtt/retrans/process)
+  const std::string cmd =
+    "ss -tinpH state established '( sport = :" + std::to_string(router_port_) +
+    " or dport = :" + std::to_string(router_port_) + " )' 2>/dev/null";
+  FILE * fp = popen(cmd.c_str(), "r");
+  if (fp == nullptr) {
+    oss << "[transport] ss 실행 실패\n";
+    return;
+  }
+  std::string out;
+  std::array<char, 4096> chunk;
+  size_t n = 0;
+  while ((n = fread(chunk.data(), 1, chunk.size(), fp)) > 0) {out.append(chunk.data(), n);}
+  pclose(fp);
+
+  std::vector<std::string> lines;
+  {
+    std::string cur;
+    for (const char c : out) {
+      if (c == '\n') {lines.push_back(cur); cur.clear();} else {cur.push_back(c);}
+    }
+    if (!cur.empty()) {lines.push_back(cur);}
+  }
+
+  struct Sock
+  {
+    std::string peer, proc;
+    long recvq {0};
+    long sendq {0};
+    double rtt {-1.0};
+    long retrans {-1};
+    bool remote {false};
+  };
+  std::vector<Sock> socks;
+  auto is_ws = [](char c) {return c == ' ' || c == '\t';};
+
+  for (size_t i = 0; i < lines.size();) {
+    const std::string & l = lines[i];
+    if (l.empty() || is_ws(l[0])) {++i; continue;}  // 헤더(소켓) 라인만 시작점
+
+    std::vector<std::string> tok;
+    std::string t;
+    for (const char c : l) {
+      if (is_ws(c)) {if (!t.empty()) {tok.push_back(t); t.clear();}} else {t.push_back(c);}
+    }
+    if (!t.empty()) {tok.push_back(t);}
+
+    Sock s;
+    // state 필터를 주면 ss는 State 컬럼을 생략한다. 첫 토큰이 숫자면 State 없음.
+    // 컬럼: [State?] Recv-Q Send-Q Local Peer [users:...]
+    const size_t base =
+      (!tok.empty() && std::isdigit(static_cast<unsigned char>(tok[0][0]))) ? 0 : 1;
+    if (tok.size() >= base + 4) {
+      s.recvq = std::atol(tok[base].c_str());
+      s.sendq = std::atol(tok[base + 1].c_str());
+      s.peer = tok[base + 3];
+    }
+    // 프로세스: users:(("name",pid=NN,...))
+    const auto up = l.find("users:((\"");
+    if (up != std::string::npos) {
+      const auto a = up + 9;
+      const auto b = l.find('"', a);
+      const std::string name = (b != std::string::npos) ? l.substr(a, b - a) : "?";
+      std::string pid;
+      const auto pp = l.find("pid=", (b == std::string::npos) ? a : b);
+      if (pp != std::string::npos) {
+        auto pe = pp + 4;
+        while (pe < l.size() && std::isdigit(static_cast<unsigned char>(l[pe]))) {
+          pid.push_back(l[pe]); ++pe;
+        }
+      }
+      s.proc = name + "(" + pid + ")";
+    } else {
+      s.proc = "?";
+    }
+    // 로컬/원격 판별 (peer IP)
+    s.remote = !(s.peer.find("127.0.0.1") != std::string::npos ||
+      s.peer.find("::1") != std::string::npos ||
+      s.peer.find("[::ffff:127.") != std::string::npos);
+    // 연속(indented) 라인에서 rtt/retrans
+    size_t j = i + 1;
+    std::string info;
+    while (j < lines.size() && !lines[j].empty() && is_ws(lines[j][0])) {
+      info += " " + lines[j]; ++j;
+    }
+    const auto rp = info.find("rtt:");
+    if (rp != std::string::npos) {s.rtt = std::atof(info.c_str() + rp + 4);}
+    const auto xp = info.find("retrans:");
+    if (xp != std::string::npos) {
+      const auto slash = info.find('/', xp);
+      if (slash != std::string::npos) {s.retrans = std::atol(info.c_str() + slash + 1);}
+    }
+    socks.push_back(s);
+    i = j;
+  }
+
+  if (socks.empty()) {
+    oss << "[transport] 라우터(:" << router_port_ << ") 관련 소켓 없음 (권한/포트 확인)\n";
+    return;
+  }
+
+  oss << "[transport] zenoh :" << router_port_ << " established 소켓 " << socks.size()
+      << "개 (Q=바이트, rtt/retrans=커널)\n";
+  for (const auto & s : socks) {
+    char buf[384];
+    std::snprintf(
+      buf, sizeof(buf),
+      "  %-26s %-4s peer=%-26s RecvQ=%ld SendQ=%ld rtt=%.2fms retrans=%ld\n",
+      s.proc.c_str(), s.remote ? "원격" : "로컬", s.peer.c_str(),
+      s.recvq, s.sendq, s.rtt, s.retrans);
+    oss << buf;
+    const bool q_warn = (s.sendq > queue_warn_bytes_ || s.recvq > queue_warn_bytes_);
+    if (q_warn) {
+      oss << "    [WARN] 큐 적체(>" << queue_warn_bytes_ << "B) → 전송/수신 병목 의심\n";
+    }
+
+    diagnostic_msgs::msg::DiagnosticStatus st;
+    st.name = "tf_monitor/socket/" + s.proc + (s.remote ? " [remote]" : " [local]");
+    st.hardware_id = s.peer;
+    st.level = q_warn ? diagnostic_msgs::msg::DiagnosticStatus::WARN
+      : diagnostic_msgs::msg::DiagnosticStatus::OK;
+    auto kv = [&st](const std::string & k, double v) {
+        diagnostic_msgs::msg::KeyValue p; p.key = k;
+        p.value = std::to_string(v); st.values.push_back(p);
+      };
+    kv("recv_q_bytes", static_cast<double>(s.recvq));
+    kv("send_q_bytes", static_cast<double>(s.sendq));
+    kv("rtt_ms", s.rtt);
+    kv("retrans_total", static_cast<double>(s.retrans));
+    st.message = s.remote ? "remote" : "local";
     da.status.push_back(st);
   }
 }
