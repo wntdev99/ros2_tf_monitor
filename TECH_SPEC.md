@@ -117,8 +117,13 @@ Zenoh 고유 메커니즘을 사용한다.
 
 ## 4. 모듈 아키텍처
 
+**패키지 그룹** (repo `ros2_tf_monitor`): 컨테이너 디렉터리 아래 두 패키지
+- `w_tf_monitor` — 진단 노드(rclcpp)
+- `w_tf_monitor_msgs` — 진단 인터페이스(rosidl): `TfMonitorReport/Summary/StreamDiag/LookupDiag/SocketDiag/AnomalyEvent`.
+  숫자 필드 기반 → PlotJuggler 시계열·rosbag 영속화 적합. 에러코드 상수는 `TfMonitorSummary`에 정의.
+
 ```
-tf_monitor (단일 패키지, rclcpp)
+w_tf_monitor (rclcpp)
 ├── core/         /tf·/tf_static 구독(올바른 QoS), 4-타임스탬프 수집,
 │                 GID↔노드 매핑(liveliness), 발행률/지연 통계, seq 유실
 ├── graph/        TF 트리 구성 + 예외 감지(충돌/사이클/끊김/NaN/만료)
