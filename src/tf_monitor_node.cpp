@@ -4,6 +4,7 @@
 #include "tf_monitor/tf_monitor_node.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <iomanip>
@@ -196,10 +197,27 @@ void TfMonitorNode::report()
       es.authorities.size(),
       es.pub_pipeline_ms.mean(), es.transport_ms.mean(), es.executor_ms.mean());
     oss << buf;
-    // R5 단서: 같은 edge를 2개 이상 authority가 발행하면 충돌 후보
+    // R5 단서: 같은 edge를 2개 이상 authority가 발행하면 충돌 후보.
+    // 누가 냈는지(노드명+GID)와 로컬/원격 추정(transport 부호)을 함께 출력한다.
     if (es.authorities.size() > 1) {
-      oss << "    [WARN] edge authority 충돌 후보: " << es.authorities.size()
-          << "개 GID가 동일 child frame 발행\n";
+      oss << "    [WARN] edge authority 충돌: " << es.authorities.size()
+          << "개 publisher가 동일 child frame 발행\n";
+      for (const auto & a : es.authorities) {
+        std::string name = "(unknown)";
+        double tmean = 0.0;
+        bool have_t = false;
+        if (auto pit = pubs_.find(a); pit != pubs_.end()) {
+          name = pit->second.node_name;
+          have_t = pit->second.transport_ms.count() > 0;
+          tmean = pit->second.transport_ms.mean();
+        }
+        char lb[256];
+        const char * loc = !have_t ? "?" : (std::abs(tmean) > 5.0 ? "원격 추정" : "로컬 추정");
+        std::snprintf(
+          lb, sizeof(lb), "        - %-24s gid=%s transport=%.2fms (%s)\n",
+          name.c_str(), a.substr(0, 12).c_str(), tmean, loc);
+        oss << lb;
+      }
     }
   }
   RCLCPP_INFO(get_logger(), "%s", oss.str().c_str());
@@ -226,6 +244,16 @@ void TfMonitorNode::report()
     kv("transport_ms_p95", es.transport_ms.percentile(0.95));
     kv("pub_pipeline_ms_mean", es.pub_pipeline_ms.mean());
     kv("executor_ms_mean", es.executor_ms.mean());
+    // 충돌 시 당사자(노드명+GID)를 KeyValue로 노출 → rqt 등에서 누가 충돌냈는지 확인
+    int ai = 0;
+    for (const auto & a : es.authorities) {
+      std::string name = "(unknown)";
+      if (auto pit = pubs_.find(a); pit != pubs_.end()) {name = pit->second.node_name;}
+      diagnostic_msgs::msg::KeyValue p;
+      p.key = "authority_" + std::to_string(ai++);
+      p.value = name + " (gid=" + a.substr(0, 12) + ")";
+      st.values.push_back(p);
+    }
     st.message = std::to_string(es.authorities.size()) + " authority";
     da.status.push_back(st);
   }

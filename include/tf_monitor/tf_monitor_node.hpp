@@ -36,22 +36,24 @@ struct PublisherStat
   uint64_t received {0};                 // 수신한 메시지(TFMessage) 수
   uint64_t lost {0};                      // 시퀀스 갭으로 추정한 유실 수
   std::unordered_set<std::string> edges;  // 이 publisher가 내보내는 edge 집합
+  // 전체 transport. min()이 곧 시계오프셋 추정치, stddev()는 오프셋에 불변인 실제 지터.
   RunningStat transport_ms;               // t2 - t1
-  RunningStat pub_pipeline_ms;            // t1 - t0
-  RunningStat executor_ms;                // t3 - t2
 };
 
-/// 한 edge(parent->child) 단위 집계.
-struct EdgeStat
+/// 한 "스트림"(publisher GID × edge) 단위 집계.
+/// 같은 edge를 여러 GID가 발행해도(auth>1) 스트림별로 분리 측정하므로
+/// rate/jitter가 섞이지 않는다. (per-(GID,edge) 분리)
+struct StreamStat
 {
-  RunningStat interarrival_ms;            // 수신 간격(rate/jitter 산출용)
-  RunningStat transport_ms;
-  RunningStat pub_pipeline_ms;
-  RunningStat executor_ms;
-  int64_t last_arrival_ns {0};            // 직전 수신 시각(t2)
-  uint64_t count {0};
-  std::unordered_set<std::string> authorities;  // 이 edge를 발행한 GID들 (R5 충돌 단서)
+  std::string gid;                        // publisher GID(hex)
+  std::string edge;                       // "parent->child"
   bool is_static {false};
+  uint64_t count {0};
+  int64_t last_arrival_ns {0};            // 직전 수신 시각(t2)
+  RunningStat interarrival_ms;            // 수신 간격(rate/jitter) — static은 미집계
+  RunningStat transport_ms;               // t2 - t1  (mean/stddev=지터/min=오프셋/p95)
+  RunningStat pub_pipeline_ms;            // t1 - t0
+  RunningStat executor_ms;                // t3 - t2
 };
 
 class TfMonitorNode : public rclcpp::Node
@@ -82,7 +84,7 @@ private:
 
   // 집계 저장소
   std::unordered_map<std::string, PublisherStat> pubs_;   // key: gid_hex
-  std::map<std::string, EdgeStat> edges_;                 // key: "parent->child"
+  std::map<std::string, StreamStat> streams_;             // key: "gid|parent->child"
   std::unordered_map<std::string, std::string> gid_node_; // gid_hex -> node name
 
   // 파라미터
