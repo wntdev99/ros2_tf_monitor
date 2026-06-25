@@ -1,4 +1,5 @@
 # 한 스트림(publisher GID × edge)의 진단. code 값은 TfMonitorSummary의 코드와 동일 의미.
+# 단위: *_ms=밀리초, *_hz=Hz, *_bps=bits/sec, count/lost=개수
 string  edge                 # "parent->child"
 string  publisher_node
 string  gid                  # 단축 hex
@@ -25,7 +26,7 @@ float64 iv_total_max_ms
 # 분포/품질
 float64 transport_p95_ms
 float64 clock_offset_ms      # = transport min (시계 오프셋 추정)
-uint64  count
-uint64  lost
-float64 loss_pct
-float64 bandwidth_bps        # 대역폭 (요구 2)
+uint64  count                # 누적 수신 transform 수 (개)
+uint64  lost                 # 누적 유실 추정 수 (개, 시퀀스 갭 기반)
+float64 loss_pct             # 손실률 (%)
+float64 bandwidth_bps        # 대역폭 (bits/sec) = 수신 TransformStamped 근사 바이트 × 8 / report 주기

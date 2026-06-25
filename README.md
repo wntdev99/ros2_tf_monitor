@@ -53,6 +53,12 @@ ros2 run w_tf_monitor tf_monitor_node --ros-args -p verbose:=true
 | `transport_diag` | `true` | `ss` 기반 소켓 진단(R7) on/off |
 | `queue_warn_bytes` | `4096` | Send-Q/Recv-Q 적체 경고 기준 |
 
+### 필드 단위 규약
+
+메시지 필드 단위는 접미사로 표기한다: **`_ms`=밀리초, `_us`=마이크로초, `_hz`=Hz,
+`_bps`=bits/sec, `_bytes`=바이트, `_pct`=%, `_sec`=초**. `count`/`lost`/`retrans_total`/
+`num_*`는 개수. `bandwidth_bps`는 **bits/sec**(= 수신 TransformStamped 근사 바이트 × 8 / report 주기).
+
 ## 에러 코드 (TfMonitorSummary.active_codes 비트마스크)
 
 `RATE_LOW · TRANSPORT_SPIKE · PUB_SPIKE · EXEC_SPIKE · AUTHORITY_CONFLICT · MULTI_PARENT ·

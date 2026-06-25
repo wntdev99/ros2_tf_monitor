@@ -1,5 +1,6 @@
 # 이상 발생 순간을 한 레코드로 묶은 이벤트 — 사후 분석/한순간 spike 추적 (요구 2·4)
 # 임계 초과 시에만 /tf_monitor/events 로 산발 발행. rosbag으로 영속화 가능.
+# 단위: *_ms=밀리초, *_bytes=바이트, rtt_ms=밀리초, retrans_total=개수, bandwidth_bps=bits/sec
 builtin_interfaces/Time stamp
 string  edge
 string  publisher_node

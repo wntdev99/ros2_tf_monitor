@@ -1,4 +1,5 @@
 # 모니터링 대상 lookup 한 건의 진단 (요구 1·R6)
+# 단위: compute_us=마이크로초, staleness_ms/expected_ms=밀리초
 string  target
 string  source
 uint16  code                 # OK / LOOKUP_STALE / LOOKUP_BROKEN

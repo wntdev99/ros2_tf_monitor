@@ -202,7 +202,8 @@ w_tf_monitor (rclcpp)
   - 인터페이스 패키지 `w_tf_monitor_msgs` 도입(패키지 그룹화). 숫자 필드 메시지 3종 발행.
   - **에러코드 판정**: 스트림/lookup/소켓/그래프의 모든 예외를 `active_codes` 비트마스크 + `SUMMARY`(level/카운트)로 환원.
   - **이상 이벤트**: spike 시 `TfAnomalyEvent`로 {주범 레이어 + 3분해 + 소켓 큐/RTT/retrans + 대역폭}을 한 레코드로.
-  - **신규 측정**: `total_ms`(t3−t0 end-to-end), `bandwidth_bps`, `expected_hz` 대비 `RATE_LOW`.
+  - **신규 측정**: `total_ms`(t3−t0 end-to-end, ms), `bandwidth_bps`(bits/sec), `expected_hz` 대비 `RATE_LOW`.
+  - **단위 규약**: 메시지 필드는 접미사로 단위 표기(`_ms`/`_us`/`_hz`/`_bps`=bits·sec/`_bytes`/`_pct`), 각 .msg에 범례 주석.
   - **영속화**: 숫자 필드라 `ros2 bag record /tf_monitor/*` → PlotJuggler replay로 사후 분석(운영 절차는 README).
   - 검증: `/tf_monitor/summary` 와이어 수신(AUTHORITY_CONFLICT/level), 이상 이벤트가 34ms total을 executor 레이어로 정확 귀속.
   - 남음(T2, 선택): TF 그래프 DOT 시각화, Prometheus/CSV exporter, Zenoh admin space 토폴로지.
