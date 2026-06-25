@@ -157,7 +157,12 @@ tf_monitor (단일 패키지, rclcpp)
 
 ## 6. 구현 단계(Phase)
 
-- **Phase 1 (Core + T0)**: 구독/QoS, 4-타임스탬프, GID↔노드, 발행률/지연/지터/유실, SLA YAML, 오버헤드 가드
+- **Phase 1 (Core + T0)**: ✅ **구현·검증 완료(2026-06-25)**. 구독/QoS, 4-타임스탬프, GID↔노드,
+  발행률/지연분해/지터/유실, 오버헤드 가드(sample_rate). 로컬 격리 라우터 + 모사 publisher(arm/swerve)로
+  end-to-end 검증: 50/30Hz 정확 검출, GID→노드명 복원, transport≈0.2ms, R5 오탐 없음.
+  (SLA YAML 기반 lookup 이상판정은 Phase 2로 이관 — Phase 1은 측정/수집까지)
+  - **검증 중 발견·수정**: `/tf_static`의 transient_local **latched 백로그**(구독 전 발행분)는 `t2−t1`이
+    수 초로 찍혀 전송지연 통계를 오염시킴 → `source_timestamp < node_start`면 transport/pub 통계에서 제외(count/edge 등록은 유지).
 - **Phase 2 (Graph + Lookup)**: 트리 예외 감지, lookup SLA 합성 판정
 - **Phase 3 (Transport)**: OS 소켓 진단 → (stats 검증 후) Zenoh admin space
 - **Phase 4 (Report/T1·T2)**: DiagnosticArray, 그래프 시각화, exporter

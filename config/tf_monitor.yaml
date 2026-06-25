@@ -1,0 +1,10 @@
+# tf_monitor Phase 1 (Core + T0) 파라미터
+# 실측 /tf QoS: RELIABLE / KEEP_LAST(100) / VOLATILE (TECH_SPEC §0)
+tf_monitor:
+  ros__parameters:
+    tf_topic: "/tf"
+    tf_static_topic: "/tf_static"
+    qos_depth: 100              # /tf publisher 의 KEEP_LAST 깊이와 일치
+    report_period_sec: 2.0      # 리포트 주기
+    window_size: 512            # 퍼센타일/지터 롤링 윈도우 크기
+    sample_rate: 1              # 오버헤드 가드: N개당 1개 처리 (고주파 시 상향)

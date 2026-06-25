@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>w_tf_monitor</name>
+  <version>0.1.0</version>
+  <description>
+    ROS 2 Jazzy + rmw_zenoh 환경에서 /tf, /tf_static 의 발행률·다계층 지연·유실·
+    버퍼/전송 병목·TF 트리 예외를 모니터링하는 진단 패키지. (Phase 1: Core + T0)
+  </description>
+  <maintainer email="jeongmin.choi@wattrobotics.ai">jeongmin</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>tf2_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>rmw</depend>
+
+  <test_depend>ament_lint_auto</test_depend>
+  <test_depend>ament_lint_common</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
