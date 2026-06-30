@@ -1,0 +1,601 @@
+// Copyright 2026
+// tf_problem_monitor — TF 문제 감지/통지 노드 (collision · static · dynamic).
+//
+// 설계: DESIGN_problem_topics.md
+//  - 상태는 배열 스냅샷(latched, 매 주기=하트비트)으로 토픽 발행, 이력은 서비스로 조회.
+//  - 동적 판정 = 학습 nominal(per-stream warmup, freeze)로부터의 절대 마진 이탈.
+//  - delay = pub+transport(=t2-t0). exec(t3-t2)는 모니터 자신 기준이라 판정 제외·진단 첨부.
+//  - clock offset은 판정에서 상쇄(편차 비교), 표시값만 min(t2-t1)로 자동 보정.
+//  - 디바운스로 떨림 방지, 프레임 churn은 last-seen 만료.
+//
+// 본 노드는 ss/popen을 쓰지 않으므로 단일 스레드 executor로도 블로킹이 없다.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "rclcpp/rclcpp.hpp"
+#include "rmw/types.h"
+#include "tf2/buffer_core.h"
+#include "tf2/time.h"
+#include "tf2_msgs/msg/tf_message.hpp"
+
+#include "w_tf_monitor_msgs/msg/tf_problem.hpp"
+#include "w_tf_monitor_msgs/msg/tf_problem_set.hpp"
+#include "w_tf_monitor_msgs/srv/get_problem_history.hpp"
+
+namespace tf_monitor
+{
+
+namespace M = w_tf_monitor_msgs::msg;
+using Problem = M::TfProblem;
+
+namespace
+{
+constexpr int64_t kInvalidSeq = -1;
+
+std::string gid_hex(const rmw_gid_t & gid)
+{
+  static const char * h = "0123456789abcdef";
+  std::string s(2 * RMW_GID_STORAGE_SIZE, '0');
+  for (size_t i = 0; i < RMW_GID_STORAGE_SIZE; ++i) {
+    s[2 * i] = h[(gid.data[i] >> 4) & 0xF];
+    s[2 * i + 1] = h[gid.data[i] & 0xF];
+  }
+  return s;
+}
+
+// 카테고리: 토픽/총카운트 분류용
+enum class Cat { Collision, Static, Dynamic };
+
+Cat cat_of(uint8_t type)
+{
+  switch (type) {
+    case Problem::TYPE_COLLISION: return Cat::Collision;
+    case Problem::TYPE_STATIC_LOST:
+    case Problem::TYPE_STATIC_CHANGED: return Cat::Static;
+    default: return Cat::Dynamic;
+  }
+}
+}  // namespace
+
+// 스트림(GID × edge) 단위 측정/학습 상태
+struct StreamStat
+{
+  std::string gid, edge, node;
+  bool is_static {false};
+  int64_t first_seen_ns {0};
+  int64_t last_seen_ns {0};
+
+  // 현재 주기 누적 (report마다 리셋)
+  uint32_t count_period {0};
+  double pub_max {0.0}, tr_max {0.0}, exec_max {0.0}, total_max {0.0}, delay_max {0.0};
+
+  // 워밍업 학습 (learned 전까지 누적)
+  uint32_t warmup_count {0};
+  double warmup_delay_sum {0.0};
+  uint32_t warmup_delay_n {0};
+  bool learned {false};
+  double nominal_hz {0.0};
+  double nominal_delay_ms {0.0};
+};
+
+// 문제 레지스트리 항목 (스냅샷 메시지 + 디바운스 카운터)
+struct ProblemRec
+{
+  Problem p;
+  uint32_t bad {0};
+  uint32_t good {0};
+};
+
+class TfProblemMonitor : public rclcpp::Node
+{
+public:
+  TfProblemMonitor()
+  : rclcpp::Node("tf_problem_monitor")
+  {
+    tf_topic_ = declare_parameter<std::string>("tf_topic", "/tf");
+    tf_static_topic_ = declare_parameter<std::string>("tf_static_topic", "/tf_static");
+    const int depth = declare_parameter<int>("qos_depth", 100);
+    report_period_sec_ = declare_parameter<double>("report_period_sec", 2.0);
+
+    collision_enable_ = declare_parameter<bool>("collision.enable", true);
+    collision_debounce_ = declare_parameter<int>("collision.debounce_count", 3);
+
+    static_relations_ = declare_parameter<std::vector<std::string>>(
+      "static_tf.relations", std::vector<std::string>{});
+    static_detect_change_ = declare_parameter<bool>("static_tf.detect_value_change", true);
+    for (const auto & r : static_relations_) {relations_set_.insert(r);}
+
+    hz_margin_ = declare_parameter<double>("dynamic_tf.hz_margin", 10.0);
+    delay_margin_ms_ = declare_parameter<double>("dynamic_tf.delay_margin_ms", 20.0);
+    dynamic_debounce_ = declare_parameter<int>("dynamic_tf.debounce_count", 3);
+
+    warmup_sec_ = declare_parameter<double>("baseline.warmup_sec", 10.0);
+    freeze_after_warmup_ = declare_parameter<bool>("baseline.freeze_after_warmup", true);
+
+    offset_correction_ = declare_parameter<bool>("clock.offset_correction", true);
+    history_capacity_ = static_cast<size_t>(declare_parameter<int>("history.capacity", 256));
+    stream_expiry_sec_ = declare_parameter<double>("stream_expiry_sec", 60.0);
+
+    buffer_active_ = !static_relations_.empty();  // static 관계 없으면 버퍼 적재 생략(리소스)
+
+    auto tf_qos = rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(depth)))
+      .reliable().durability_volatile();
+    auto static_qos = rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(depth)))
+      .reliable().transient_local();
+    auto latched = rclcpp::QoS(1).reliable().transient_local();
+
+    sub_tf_ = create_subscription<tf2_msgs::msg::TFMessage>(
+      tf_topic_, tf_qos,
+      [this](const tf2_msgs::msg::TFMessage & m, const rclcpp::MessageInfo & i) {
+        this->on_tf(m, i, false);
+      });
+    sub_static_ = create_subscription<tf2_msgs::msg::TFMessage>(
+      tf_static_topic_, static_qos,
+      [this](const tf2_msgs::msg::TFMessage & m, const rclcpp::MessageInfo & i) {
+        this->on_tf(m, i, true);
+      });
+
+    pub_collision_ = create_publisher<M::TfProblemSet>("~/tf_collision", latched);
+    pub_static_ = create_publisher<M::TfProblemSet>("~/static_tf", latched);
+    pub_dynamic_ = create_publisher<M::TfProblemSet>("~/dynamic_tf", latched);
+
+    srv_history_ = create_service<w_tf_monitor_msgs::srv::GetProblemHistory>(
+      "~/get_problem_history",
+      [this](
+        const std::shared_ptr<w_tf_monitor_msgs::srv::GetProblemHistory::Request> req,
+        std::shared_ptr<w_tf_monitor_msgs::srv::GetProblemHistory::Response> res) {
+        this->on_history(req, res);
+      });
+
+    using namespace std::chrono_literals;
+    gid_timer_ = create_wall_timer(1s, [this]() {this->refresh_gid();});
+    const auto period = std::chrono::duration<double>(report_period_sec_);
+    report_timer_ = create_wall_timer(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(period),
+      [this]() {this->report();});
+
+    node_start_ns_ = clock_.now().nanoseconds();
+    last_report_ns_ = node_start_ns_;
+    RCLCPP_INFO(
+      get_logger(),
+      "tf_problem_monitor 시작: period=%.1fs warmup=%.1fs hz_margin=%.1f delay_margin=%.1fms "
+      "static_relations=%zu buffer=%s",
+      report_period_sec_, warmup_sec_, hz_margin_, delay_margin_ms_,
+      static_relations_.size(), buffer_active_ ? "on" : "off");
+  }
+
+private:
+  // ───────────────────────── 수신 콜백 ─────────────────────────
+  void refresh_gid()
+  {
+    for (const auto & ep : get_publishers_info_by_topic(tf_topic_)) {
+      const auto & g = ep.endpoint_gid();
+      static const char * h = "0123456789abcdef";
+      std::string s(2 * g.size(), '0');
+      for (size_t i = 0; i < g.size(); ++i) {
+        s[2 * i] = h[(g[i] >> 4) & 0xF]; s[2 * i + 1] = h[g[i] & 0xF];
+      }
+      gid_node_[s] = (ep.node_namespace() == "/")
+        ? ep.node_name() : ep.node_namespace() + "/" + ep.node_name();
+    }
+  }
+
+  void on_tf(
+    const tf2_msgs::msg::TFMessage & msg, const rclcpp::MessageInfo & info, bool is_static)
+  {
+    const int64_t t3 = clock_.now().nanoseconds();
+    const auto & ri = info.get_rmw_message_info();
+    const int64_t t1 = ri.source_timestamp;
+    const int64_t t2 = ri.received_timestamp;
+    const std::string gid = gid_hex(ri.publisher_gid);
+    const bool latched_backlog = (t1 > 0 && t1 < node_start_ns_);
+
+    // 오프셋 추정용: 최소 (t2 - t1) 추적 (표시 보정 전용)
+    if (!latched_backlog && t1 > 0 && t2 > 0) {
+      const double raw_tr_ms = (t2 - t1) / 1e6;
+      if (!offset_seen_ || raw_tr_ms < offset_min_tr_ms_) {
+        offset_min_tr_ms_ = raw_tr_ms; offset_seen_ = true;
+      }
+    }
+
+    std::string node_name = "(unknown)";
+    if (auto it = gid_node_.find(gid); it != gid_node_.end()) {node_name = it->second;}
+
+    for (const auto & tf : msg.transforms) {
+      const std::string edge = tf.header.frame_id + "->" + tf.child_frame_id;
+      const std::string key = gid + "|" + edge;
+      const int64_t t0 = rclcpp::Time(tf.header.stamp).nanoseconds();
+
+      auto it = streams_.find(key);
+      if (it == streams_.end()) {
+        it = streams_.emplace(key, StreamStat{}).first;
+        it->second.gid = gid;
+        it->second.edge = edge;
+        it->second.first_seen_ns = t3;
+      }
+      auto & s = it->second;
+      s.node = node_name;
+      s.is_static = is_static;
+      s.last_seen_ns = t3;
+      ++s.count_period;
+
+      // 레이어 분해 (latched 백로그·static은 지연통계 오염원 → 제외)
+      if (!latched_backlog && !is_static && t0 > 0 && t1 > 0 && t2 > 0) {
+        const double pub_ms = (t1 - t0) / 1e6;
+        const double tr_ms = (t2 - t1) / 1e6;
+        const double exec_ms = (t3 - t2) / 1e6;
+        const double total_ms = (t3 - t0) / 1e6;
+        const double delay_ms = pub_ms + tr_ms;  // = t2 - t0
+        s.pub_max = std::max(s.pub_max, pub_ms);
+        s.tr_max = std::max(s.tr_max, tr_ms);
+        s.exec_max = std::max(s.exec_max, exec_ms);
+        s.total_max = std::max(s.total_max, total_ms);
+        s.delay_max = std::max(s.delay_max, delay_ms);
+        if (!s.learned) {
+          s.warmup_delay_sum += delay_ms; ++s.warmup_delay_n;
+        }
+      }
+      if (!s.learned && !is_static) {++s.warmup_count;}
+
+      // static 값 추적 (LOST 판정용 버퍼 적재 + CHANGED 비교)
+      if (is_static && buffer_active_) {
+        const auto & tr = tf.transform;
+        const bool finite =
+          std::isfinite(tr.translation.x) && std::isfinite(tr.translation.y) &&
+          std::isfinite(tr.translation.z) && std::isfinite(tr.rotation.x) &&
+          std::isfinite(tr.rotation.y) && std::isfinite(tr.rotation.z) &&
+          std::isfinite(tr.rotation.w);
+        if (finite) {
+          try {
+            buffer_.setTransform(tf, node_name.empty() ? gid : node_name, true);
+          } catch (const tf2::TransformException &) {}
+          check_static_change(edge, tf.transform, node_name);
+        }
+      }
+    }
+
+    // 동적 tf도 버퍼에 넣어야 다홉 static 관계 lookup 가능 (관계 설정 시에만)
+    if (!is_static && buffer_active_ && !latched_backlog) {
+      for (const auto & tf : msg.transforms) {
+        const auto & tr = tf.transform;
+        if (std::isfinite(tr.translation.x) && std::isfinite(tr.rotation.w)) {
+          try {buffer_.setTransform(tf, gid, false);} catch (const tf2::TransformException &) {}
+        }
+      }
+    }
+  }
+
+  // static 불변값이 바뀌었는지 (CHANGED) — 직접 static edge 한정
+  void check_static_change(
+    const std::string & edge, const geometry_msgs::msg::Transform & tr,
+    const std::string & node)
+  {
+    if (!static_detect_change_) {return;}
+    auto it = static_vals_.find(edge);
+    if (it == static_vals_.end()) {
+      static_vals_[edge] = tr; return;
+    }
+    const auto & o = it->second;
+    const double eps = 1e-6;
+    const bool changed =
+      std::abs(o.translation.x - tr.translation.x) > eps ||
+      std::abs(o.translation.y - tr.translation.y) > eps ||
+      std::abs(o.translation.z - tr.translation.z) > eps ||
+      std::abs(o.rotation.x - tr.rotation.x) > eps ||
+      std::abs(o.rotation.y - tr.rotation.y) > eps ||
+      std::abs(o.rotation.z - tr.rotation.z) > eps ||
+      std::abs(o.rotation.w - tr.rotation.w) > eps;
+    if (changed && relations_set_.count(edge)) {
+      pending_static_changed_[edge] = node;  // report()에서 후보로 소비
+    }
+    it->second = tr;
+  }
+
+  // ───────────────────────── 주기 평가 ─────────────────────────
+  void report()
+  {
+    const int64_t now_ns = clock_.now().nanoseconds();
+    double elapsed = (now_ns - last_report_ns_) / 1e9;
+    if (elapsed <= 0.0) {elapsed = report_period_sec_;}
+    last_report_ns_ = now_ns;
+
+    // 이번 주기 후보 (key = type|id)
+    std::unordered_map<std::string, Problem> cand;
+
+    detect_dynamic(now_ns, elapsed, cand);
+    if (collision_enable_) {detect_collision(now_ns, cand);}
+    detect_static(now_ns, cand);
+
+    reconcile(now_ns, cand);
+
+    publish_set(pub_collision_, Cat::Collision, now_ns);
+    publish_set(pub_static_, Cat::Static, now_ns);
+    publish_set(pub_dynamic_, Cat::Dynamic, now_ns);
+
+    // 주기 누적 리셋 + churn 만료
+    const int64_t expiry_ns = static_cast<int64_t>(stream_expiry_sec_ * 1e9);
+    for (auto it = streams_.begin(); it != streams_.end();) {
+      auto & s = it->second;
+      s.count_period = 0;
+      s.pub_max = s.tr_max = s.exec_max = s.total_max = s.delay_max = 0.0;
+      if (now_ns - s.last_seen_ns > expiry_ns) {it = streams_.erase(it);} else {++it;}
+    }
+    pending_static_changed_.clear();
+  }
+
+  void detect_dynamic(
+    int64_t now_ns, double elapsed, std::unordered_map<std::string, Problem> & cand)
+  {
+    const int64_t warmup_ns = static_cast<int64_t>(warmup_sec_ * 1e9);
+    for (auto & [key, s] : streams_) {
+      if (s.is_static) {continue;}
+
+      // 워밍업 종료 시 nominal 고정
+      if (!s.learned && (now_ns - s.first_seen_ns) >= warmup_ns) {
+        const double age = std::max(1e-3, (now_ns - s.first_seen_ns) / 1e9);
+        s.nominal_hz = s.warmup_count / age;
+        s.nominal_delay_ms = (s.warmup_delay_n > 0)
+          ? s.warmup_delay_sum / s.warmup_delay_n : 0.0;
+        s.learned = freeze_after_warmup_ ? true : s.learned;
+      }
+      if (!s.learned) {continue;}  // 학습 중엔 판정 보류
+
+      const double cur_hz = s.count_period / elapsed;
+      // RATE: nominal 에서 hz_margin 이상 하락
+      if (s.nominal_hz > 0.0 && cur_hz < (s.nominal_hz - hz_margin_)) {
+        Problem p = make_dynamic(s, Problem::TYPE_DYNAMIC_RATE, cur_hz);
+        char buf[160];
+        std::snprintf(
+          buf, sizeof(buf), "rate %.1fHz < nominal %.1f - margin %.1f",
+          cur_hz, s.nominal_hz, hz_margin_);
+        p.detail = buf;
+        cand[std::to_string(p.type) + "|" + p.id] = p;
+      }
+      // DELAY: 주기 max delay 가 nominal+margin 초과 (표본 있을 때만)
+      if (s.count_period > 0 && s.delay_max > (s.nominal_delay_ms + delay_margin_ms_)) {
+        Problem p = make_dynamic(s, Problem::TYPE_DYNAMIC_DELAY, cur_hz);
+        char buf[160];
+        std::snprintf(
+          buf, sizeof(buf), "max delay %.2fms > nominal %.2f + margin %.1f (transport_max %.2f)",
+          s.delay_max, s.nominal_delay_ms, delay_margin_ms_, disp(s.tr_max));
+        p.detail = buf;
+        cand[std::to_string(p.type) + "|" + p.id] = p;
+      }
+    }
+  }
+
+  Problem make_dynamic(const StreamStat & s, uint8_t type, double /*cur_hz*/)
+  {
+    Problem p;
+    p.id = s.edge;
+    p.type = type;
+    p.severity = Problem::SEV_WARN;
+    p.edge = s.edge;
+    p.nodes = {s.node};
+    // pub_pipeline(t1-t0)은 발행자 단일 시계라 오프셋 무관 → 보정 안 함.
+    // transport(t2-t1)만 보정, 샘플이 있을 때만(무트래픽 시 가짜값 방지).
+    p.pub_pipeline_max_ms = s.pub_max;
+    p.transport_max_ms = (s.tr_max > 0.0) ? disp(s.tr_max) : 0.0;
+    p.exec_max_ms = s.exec_max;  // 모니터 기준(보정 안 함)
+    p.total_max_ms = s.total_max;
+    p.measured_delay_ms = s.delay_max;
+    p.nominal_hz = s.nominal_hz;
+    p.nominal_delay_ms = s.nominal_delay_ms;
+    return p;
+  }
+
+  void detect_collision(int64_t /*now_ns*/, std::unordered_map<std::string, Problem> & cand)
+  {
+    // edge → 이번 주기 활성 (gid,node) 모음
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> by_edge;
+    for (auto & [key, s] : streams_) {
+      if (s.count_period == 0) {continue;}
+      by_edge[s.edge].emplace_back(s.gid, s.node);
+    }
+    for (auto & [edge, list] : by_edge) {
+      if (list.size() < 2) {continue;}  // 같은 주기 내 2개 이상 GID = 충돌
+      Problem p;
+      p.id = edge;
+      p.type = Problem::TYPE_COLLISION;
+      p.severity = Problem::SEV_ERROR;
+      p.edge = edge;
+      for (auto & [g, n] : list) {p.nodes.push_back(n + "(" + g.substr(0, 8) + ")");}
+      p.detail = std::to_string(list.size()) + "개 발행자가 동일 edge 발행";
+      cand[std::to_string(p.type) + "|" + p.id] = p;
+    }
+  }
+
+  void detect_static(int64_t /*now_ns*/, std::unordered_map<std::string, Problem> & cand)
+  {
+    for (const auto & rel : static_relations_) {
+      const auto pos = rel.find("->");
+      if (pos == std::string::npos) {continue;}
+      const std::string parent = rel.substr(0, pos);
+      const std::string child = rel.substr(pos + 2);
+
+      bool ok = false;
+      if (buffer_active_) {
+        ok = buffer_.canTransform(parent, child, tf2::TimePointZero);
+      }
+      if (ok) {ever_ok_.insert(rel);}
+
+      // LOST: 한 번이라도 조회됐었는데 지금 안 됨
+      if (!ok && ever_ok_.count(rel)) {
+        Problem p;
+        p.id = rel; p.type = Problem::TYPE_STATIC_LOST; p.severity = Problem::SEV_ERROR;
+        p.edge = rel; p.detail = "이전엔 조회되던 static 관계가 조회 불가";
+        cand[std::to_string(p.type) + "|" + p.id] = p;
+      }
+    }
+    // CHANGED: 이번 주기에 감지된 값 변경 (이벤트성 → 다음 주기에 자동 해제)
+    for (auto & [edge, node] : pending_static_changed_) {
+      Problem p;
+      p.id = edge; p.type = Problem::TYPE_STATIC_CHANGED; p.severity = Problem::SEV_WARN;
+      p.edge = edge; p.nodes = {node};
+      p.detail = "불변이어야 할 static 값이 런타임에 변경됨";
+      cand[std::to_string(p.type) + "|" + p.id] = p;
+    }
+  }
+
+  int debounce_for(uint8_t type) const
+  {
+    switch (cat_of(type)) {
+      case Cat::Collision: return std::max(1, collision_debounce_);
+      case Cat::Dynamic: return std::max(1, dynamic_debounce_);
+      case Cat::Static: return 1;  // LOST/CHANGED는 즉시 반영
+    }
+    return 1;
+  }
+
+  // 후보 ↔ 레지스트리 조정 (디바운스 + 활성/해제 전이)
+  void reconcile(int64_t now_ns, std::unordered_map<std::string, Problem> & cand)
+  {
+    builtin_interfaces::msg::Time now_t = rclcpp::Time(now_ns);
+
+    std::unordered_set<std::string> seen;
+    for (auto & [k, tp] : cand) {
+      seen.insert(k);
+      auto & rec = reg_[k];
+      const bool fresh = rec.p.id.empty() && rec.p.edge.empty();
+      // 동적 데이터 갱신 (관리 필드 제외)
+      const uint32_t occ = rec.p.occurrence_count;
+      const bool was_active = rec.p.active;
+      const auto first = rec.p.first_seen;
+      rec.p = tp;
+      rec.p.occurrence_count = occ;
+      rec.p.active = was_active;
+      rec.p.first_seen = first;
+      if (fresh) {rec.p.first_seen = now_t;}
+      rec.p.last_seen = now_t;
+
+      rec.bad++; rec.good = 0;
+      if (!rec.p.active && static_cast<int>(rec.bad) >= debounce_for(rec.p.type)) {
+        rec.p.active = true;
+        rec.p.first_seen = now_t;
+        rec.p.occurrence_count++;
+        total_[cat_of(rec.p.type)]++;
+      }
+    }
+    for (auto & [k, rec] : reg_) {
+      if (seen.count(k)) {continue;}
+      rec.good++; rec.bad = 0;
+      if (rec.p.active && static_cast<int>(rec.good) >= debounce_for(rec.p.type)) {
+        rec.p.active = false;
+        push_history(rec.p);
+      }
+    }
+  }
+
+  void push_history(const Problem & p)
+  {
+    if (history_.size() >= history_capacity_) {
+      history_.pop_front(); ++dropped_count_;
+    }
+    history_.push_back(p);
+  }
+
+  void publish_set(
+    rclcpp::Publisher<M::TfProblemSet>::SharedPtr & pub, Cat c, int64_t now_ns)
+  {
+    M::TfProblemSet set;
+    set.header.stamp = rclcpp::Time(now_ns);
+    for (auto & [k, rec] : reg_) {
+      if (rec.p.active && cat_of(rec.p.type) == c) {set.problems.push_back(rec.p);}
+    }
+    set.current_count = static_cast<uint32_t>(set.problems.size());
+    set.total_count = total_[c];
+    pub->publish(set);
+  }
+
+  // ───────────────────────── 서비스 ─────────────────────────
+  void on_history(
+    const std::shared_ptr<w_tf_monitor_msgs::srv::GetProblemHistory::Request> req,
+    std::shared_ptr<w_tf_monitor_msgs::srv::GetProblemHistory::Response> res)
+  {
+    auto match = [&](const Problem & p) {
+      if (req->type_filter != w_tf_monitor_msgs::srv::GetProblemHistory::Request::TYPE_ANY &&
+        p.type != req->type_filter) {return false;}
+      if (!req->edge_filter.empty() && p.edge != req->edge_filter) {return false;}
+      return true;
+    };
+    for (const auto & p : history_) {if (match(p)) {res->history.push_back(p);}}
+    for (auto & [k, rec] : reg_) {  // 현재 활성도 포함
+      if (rec.p.active && match(rec.p)) {res->history.push_back(rec.p);}
+    }
+    uint32_t total = 0;
+    for (auto & [c, n] : total_) {total += n;}
+    res->total_count = total;
+    res->dropped_count = dropped_count_;
+  }
+
+  // 표시 보정값 (음수 transport 방지): 판정엔 안 쓰고 표시에만
+  double disp(double tr_ms) const
+  {
+    if (!offset_correction_ || !offset_seen_) {return tr_ms;}
+    const double v = tr_ms - offset_min_tr_ms_;
+    return v < 0.0 ? 0.0 : v;
+  }
+
+  // 파라미터
+  std::string tf_topic_, tf_static_topic_;
+  double report_period_sec_ {2.0};
+  bool collision_enable_ {true};
+  int collision_debounce_ {3};
+  std::vector<std::string> static_relations_;
+  bool static_detect_change_ {true};
+  double hz_margin_ {10.0}, delay_margin_ms_ {20.0};
+  int dynamic_debounce_ {3};
+  double warmup_sec_ {10.0};
+  bool freeze_after_warmup_ {true};
+  bool offset_correction_ {true};
+  size_t history_capacity_ {256};
+  double stream_expiry_sec_ {60.0};
+  bool buffer_active_ {false};
+
+  rclcpp::Clock clock_ {RCL_SYSTEM_TIME};
+  int64_t node_start_ns_ {0};
+  int64_t last_report_ns_ {0};
+
+  rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr sub_tf_, sub_static_;
+  rclcpp::Publisher<M::TfProblemSet>::SharedPtr pub_collision_, pub_static_, pub_dynamic_;
+  rclcpp::Service<w_tf_monitor_msgs::srv::GetProblemHistory>::SharedPtr srv_history_;
+  rclcpp::TimerBase::SharedPtr gid_timer_, report_timer_;
+
+  tf2::BufferCore buffer_;
+  std::unordered_map<std::string, std::string> gid_node_;
+  std::unordered_map<std::string, StreamStat> streams_;
+  std::unordered_map<std::string, ProblemRec> reg_;
+  std::unordered_map<Cat, uint32_t> total_ {
+    {Cat::Collision, 0}, {Cat::Static, 0}, {Cat::Dynamic, 0}};
+  std::deque<Problem> history_;
+  uint32_t dropped_count_ {0};
+
+  // static
+  std::unordered_set<std::string> relations_set_ {};
+  std::unordered_set<std::string> ever_ok_;
+  std::unordered_map<std::string, geometry_msgs::msg::Transform> static_vals_;
+  std::unordered_map<std::string, std::string> pending_static_changed_;
+
+  // offset 표시 보정
+  bool offset_seen_ {false};
+  double offset_min_tr_ms_ {0.0};
+};
+
+}  // namespace tf_monitor
+
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  rclcpp::spin(std::make_shared<tf_monitor::TfProblemMonitor>());
+  rclcpp::shutdown();
+  return 0;
+}

@@ -43,7 +43,19 @@ ament_target_dependencies(tf_probe
   geometry_msgs
   rmw)
 
-install(TARGETS tf_monitor_node tf_probe
+add_executable(tf_problem_monitor src/tf_problem_monitor.cpp)
+target_include_directories(tf_problem_monitor PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+ament_target_dependencies(tf_problem_monitor
+  rclcpp
+  w_tf_monitor_msgs
+  tf2
+  tf2_msgs
+  geometry_msgs
+  rmw)
+
+install(TARGETS tf_monitor_node tf_probe tf_problem_monitor
   DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY launch config
