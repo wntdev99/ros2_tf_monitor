@@ -86,6 +86,72 @@ ros2 run plotjuggler plotjuggler   # /tf_probe/sample 구독 → inst_hz / trans
 `_bps`=bits/sec, `_bytes`=바이트, `_pct`=%, `_sec`=초**. `count`/`lost`/`retrans_total`/
 `num_*`는 개수. `bandwidth_bps`는 **bits/sec**(= 수신 TransformStamped 근사 바이트 × 8 / report 주기).
 
+## TF 문제 감지/통지: `tf_problem_monitor`
+
+운영 중 TF 문제를 **부류별 전용 토픽으로 현재 상태(스냅샷)** 통지하고, **과거 이력은 서비스**로
+조회하는 독립 노드. 설계 근거는 [`DESIGN_problem_topics.md`](./DESIGN_problem_topics.md).
+기존 `tf_monitor_node`와 무관하게 단독 동작하며, `ss`/`popen`을 쓰지 않아 단일 스레드에서 블로킹이 없다.
+
+```bash
+ros2 launch w_tf_monitor tf_problem_monitor.launch.py
+# 또는
+ros2 run w_tf_monitor tf_problem_monitor --ros-args --params-file <config>.yaml
+```
+
+### 발행 토픽 / 서비스
+
+| 토픽 | 타입 | 내용 |
+|---|---|---|
+| `~/tf_collision` | `TfProblemSet` | 같은 주기 내 동일 edge를 2+ 발행자가 냄(권한 충돌) |
+| `~/static_tf` | `TfProblemSet` | static 관계 LOST / MISSING / CHANGED |
+| `~/dynamic_tf` | `TfProblemSet` | 동적 tf 발행률 저하 / 지연 초과 |
+| `~/get_problem_history` | `GetProblemHistory`(srv) | 해제분 포함 이력 조회(type/edge 필터) |
+
+**스냅샷 의미론**: 각 토픽은 매 주기 **현재 활성 문제 전체**를 배열(`problems[]`)로 1건 발행(latched).
+메시지 하나 = 완전한 현재 상태. `header.stamp`가 곧 **하트비트**(갱신 멈추면 모니터 사망).
+`current_count`=활성 수, `total_count`=런타임 누적(해제돼도 유지). 해제된 문제 상세는 서비스로.
+
+```bash
+ros2 topic echo --once /tf_problem_monitor/dynamic_tf            # 현재 활성 문제
+ros2 service call /tf_problem_monitor/get_problem_history \
+  w_tf_monitor_msgs/srv/GetProblemHistory "{type_filter: 255, edge_filter: ''}"
+```
+
+### 문제 타입 (`TfProblem.type`)
+
+| 값 | 타입 | 의미 |
+|---|---|---|
+| 0 | `COLLISION` | 같은 edge를 2+ GID/노드가 동시 발행 |
+| 1 | `STATIC_LOST` | 공급되던 static의 **발행자가 그래프에서 전멸**(새 노드는 못 받음) |
+| 2 | `STATIC_CHANGED` | 불변이어야 할 static 값이 런타임에 변경(이벤트성) |
+| 3 | `DYNAMIC_RATE` | 발행률이 학습 nominal − `hz_margin` 미만 |
+| 4 | `DYNAMIC_DELAY` | max delay가 학습 nominal + `delay_margin_ms` 초과 |
+| 5 | `STATIC_MISSING` | config 지정했으나 한 번도 공급/조회 안 됨(오설정·노드 미기동) |
+
+### 판정 모델 — 학습 nominal로부터의 절대 편차
+
+기동 후 `baseline.warmup_sec`(기본 10초)는 **판정 보류 + nominal 학습**(시스템 안정화 겸용).
+이후 nominal 고정. 동적 판정은 각 edge가 **자기 평소값에서 절대 마진만큼 벗어남**으로 한다
+(전역 마진 하나로 모든 동적 tf 커버, edge별 설정 불필요).
+- `delay = t2 − t0 = pub_pipeline + transport`(transport 포함, exec 제외).
+- 문제 시 pub/transport/exec **max**를 첨부해 병목 위치를 표시.
+
+### 운영 노트 (꼭 읽을 것)
+
+- **`delay_margin_ms`는 환경별 튜닝 필요**. 바쁜 머신은 스케줄링 지터로 기본 20ms가 빡빡해
+  거짓 `DYNAMIC_DELAY`가 누적될 수 있다. 실측 nominal·지터를 보고 상향한다.
+- **`exec_ms`는 모니터 자신의 콜백 pickup**이지 실제 소비 노드의 exec가 아니다. 판정에서 제외,
+  진단용으로만 첨부. 값이 크면 "모니터 과부하 → 측정 타이밍 자체를 의심"하라는 신호.
+- **모니터는 자기 자신에게 도달하는 delay를 잰다.** transport는 *발행자 → 모니터* 구간이므로,
+  특정 머신의 소비 지연을 정확히 보려면 **그 tf를 쓰는 머신에 모니터를 둔다(머신당 1개 권장).**
+- **STATIC_LOST 감지 지연**은 미들웨어 참가자 생존 타임아웃에 의존한다. 노드 **정상 종료**는
+  ~1초, **하드 크래시(`kill -9`)** 는 DDS/Zenoh lease 만료까지(수~십 초) 지연. `static_tf.debounce_count`로
+  디스커버리 지연·재시작 공백의 거짓 LOST를 흡수.
+- **clock offset**: 판정은 nominal 대비 편차라 오프셋이 상쇄돼 보정 불요. 표시 transport만
+  `min(t2−t1)`로 자동 보정. 근본 해결은 머신 간 chrony/PTP 시간동기.
+
+> 주요 파라미터는 [`config/tf_problem_monitor.yaml`](./w_tf_monitor/config/tf_problem_monitor.yaml) 참고.
+
 ## 에러 코드 (TfMonitorSummary.active_codes 비트마스크)
 
 `RATE_LOW · TRANSPORT_SPIKE · PUB_SPIKE · EXEC_SPIKE · AUTHORITY_CONFLICT · MULTI_PARENT ·
