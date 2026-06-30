@@ -457,9 +457,12 @@ private:
         continue;
       }
 
-      // 직접 공급자 없음 → 다홉(chain)일 수 있으니 버퍼 canTransform 폴백
+      // 직접 공급자 없음 → 다홉(chain)일 수 있으니 버퍼 canTransform 폴백.
+      // 프레임 미존재 시 canTransform이 매 주기 WARN을 뱉으므로 존재 확인 후 호출.
       bool ok = false;
-      if (buffer_active_) {ok = buffer_.canTransform(parent, child, tf2::TimePointZero);}
+      if (buffer_active_ && buffer_._frameExists(parent) && buffer_._frameExists(child)) {
+        ok = buffer_.canTransform(parent, child, tf2::TimePointZero);
+      }
       if (ok) {ever_ok_.insert(rel); continue;}
       if (ever_ok_.count(rel)) {  // 체인으로 조회되던게 끊김 → LOST
         Problem p;

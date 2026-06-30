@@ -1,0 +1,40 @@
+# tf_problem_monitor 파라미터 — TF 문제 감지/통지 (collision · static · dynamic)
+# 설계: DESIGN_problem_topics.md
+tf_problem_monitor:
+  ros__parameters:
+    tf_topic: "/tf"
+    tf_static_topic: "/tf_static"
+    qos_depth: 100              # /tf publisher 의 KEEP_LAST 깊이와 일치
+    report_period_sec: 2.0      # 스냅샷(=하트비트) 발행 주기
+
+    # ── 충돌 (같은 주기 내 동일 edge를 2+ GID가 발행) ──
+    collision:
+      enable: true
+      debounce_count: 3         # 연속 N주기 위반 시 active, 연속 N주기 정상 시 해제
+
+    # ── 정적 (공급자 생존 기반 LOST + MISSING + CHANGED) ──
+    static_tf:
+      # 검사할 static 관계만 지정 (직접 static edge 권장: 센서 마운트 등)
+      relations:
+        - "base_link->lidar"
+      detect_value_change: true # 불변이어야 할 static 값 변경(CHANGED) 감지
+      debounce_count: 2         # LOST/MISSING 디바운스(CHANGED는 이벤트성이라 즉시)
+
+    # ── 동적 (모든 동적 tf: 학습 nominal에서 절대 마진 이탈) ──
+    dynamic_tf:
+      hz_margin: 10.0           # nominal hz 에서 이만큼↓ 떨어지면 DYNAMIC_RATE
+      delay_margin_ms: 20.0     # nominal delay 에서 이만큼↑ 늘면 DYNAMIC_DELAY
+                                # (바쁜 머신은 스케줄링 지터로 빡빡할 수 있음 → 환경별 상향)
+      debounce_count: 3
+
+    # ── 베이스라인 학습 ──
+    baseline:
+      warmup_sec: 10.0          # 기동 후 이 구간은 판정 보류 + nominal 학습(시스템 안정화 겸용)
+      freeze_after_warmup: true # 학습 후 nominal 고정(서서히 악화되는 열화 포착)
+
+    # ── 기타 ──
+    clock:
+      offset_correction: true   # 표시용 transport 보정(min(t2-t1)). 판정엔 상쇄로 불요
+    history:
+      capacity: 256             # 이력 서비스 링버퍼 상한
+    stream_expiry_sec: 60.0     # 이 시간 이상 미수신 스트림은 만료(프레임 churn 메모리 방지)
