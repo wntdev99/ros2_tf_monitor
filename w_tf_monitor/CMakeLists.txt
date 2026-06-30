@@ -58,6 +58,9 @@ ament_target_dependencies(tf_problem_monitor
 install(TARGETS tf_monitor_node tf_probe tf_problem_monitor
   DESTINATION lib/${PROJECT_NAME})
 
+install(PROGRAMS scripts/tf_config_gen.py
+  DESTINATION lib/${PROJECT_NAME})
+
 install(DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME})
 

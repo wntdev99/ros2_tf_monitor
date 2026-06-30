@@ -168,6 +168,19 @@ dynamic_tf:
 - 비우면: 전체 동적 tf 추적(하위호환, 개발용). **운영 배포는 명시 권장**(결정적·재시작에 견고).
 - **충돌 감지는 목록과 무관하게 전역** — 예기치 않은 발행자가 끼어드는 것 자체가 문제이므로.
 
+### config 후보 자동 생성: `tf_config_gen.py`
+
+`tracked_edges`·`relations`·`telemetry_edges`를 손으로 다 적기 번거로우면, 현재 떠 있는 tf를
+잠깐 관측해 **config 형식 그대로 출력**하는 일회성 유틸을 쓴다. 출력을 복붙해 필요한 것만 남기면 된다.
+
+```bash
+# 실제 tf를 보려면 그 환경의 미들웨어/도메인에서 실행할 것
+ros2 run w_tf_monitor tf_config_gen.py --ros-args -p duration_sec:=5.0
+ros2 run w_tf_monitor tf_config_gen.py 2>/dev/null > tf_edges.yaml   # 로그 빼고 저장
+```
+동적/정적 edge를 분류해 `dynamic_tf.tracked_edges`(관측 hz 주석 포함)·`static_tf.relations`·
+`telemetry_edges` 블록으로 출력하고 종료한다. hz는 관측창 기반 근사치(주석)다.
+
 ### 판정 모델 — 학습 nominal로부터의 절대 편차
 
 기동 후 `baseline.warmup_sec`(기본 10초)는 **판정 보류 + nominal 학습**(시스템 안정화 겸용).
