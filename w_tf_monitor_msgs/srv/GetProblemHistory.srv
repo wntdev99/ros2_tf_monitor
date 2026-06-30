@@ -1,0 +1,8 @@
+# 해제분 포함 과거 문제 이력 조회(통합 1개). 토픽=현재상태, 서비스=과거이력.
+uint8  TYPE_ANY = 255
+uint8  type_filter   # TfProblem.TYPE_* 또는 TYPE_ANY(255)=전체
+string edge_filter   # "" = 전체
+---
+TfProblem[] history        # 해제분 포함 (링버퍼 상한 내)
+uint32      total_count    # 런타임 누적 발생 총수
+uint32      dropped_count  # 상한 초과로 버려진 오래된 건수
