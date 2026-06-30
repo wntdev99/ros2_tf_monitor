@@ -16,6 +16,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   msg/TfProbeSample.msg
   msg/TfProblem.msg
   msg/TfProblemSet.msg
+  msg/TfStreamTelemetry.msg
+  msg/TfTelemetry.msg
   srv/GetProblemHistory.srv
   DEPENDENCIES builtin_interfaces std_msgs
 )

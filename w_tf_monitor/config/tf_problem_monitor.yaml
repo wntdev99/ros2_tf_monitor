@@ -32,6 +32,14 @@ tf_problem_monitor:
       warmup_sec: 10.0          # 기동 후 이 구간은 판정 보류 + nominal 학습(시스템 안정화 겸용)
       freeze_after_warmup: true # 학습 후 nominal 고정(서서히 악화되는 열화 포착)
 
+    # ── 평상시 텔레메트리(plot/튜닝용) ──
+    debug: false                # true면 ~/telemetry 로 매 주기 현재값·nominal·headroom 발행
+    # plot할 edge를 순서대로 지정 → streams[i] 슬롯이 고정되어 인덱스가 흔들리지 않음.
+    # 비우면 all-mode(발견 순서로 슬롯 예약). plot 안정성·탐색 편의를 위해 명시 권장.
+    telemetry_edges:
+      - "odom->base_footprint"
+      - "map->odom"
+
     # ── 기타 ──
     clock:
       offset_correction: true   # 표시용 transport 보정(min(t2-t1)). 판정엔 상쇄로 불요

@@ -29,6 +29,8 @@
 
 #include "w_tf_monitor_msgs/msg/tf_problem.hpp"
 #include "w_tf_monitor_msgs/msg/tf_problem_set.hpp"
+#include "w_tf_monitor_msgs/msg/tf_stream_telemetry.hpp"
+#include "w_tf_monitor_msgs/msg/tf_telemetry.hpp"
 #include "w_tf_monitor_msgs/srv/get_problem_history.hpp"
 
 namespace tf_monitor
@@ -127,6 +129,10 @@ public:
     history_capacity_ = static_cast<size_t>(declare_parameter<int>("history.capacity", 256));
     stream_expiry_sec_ = declare_parameter<double>("stream_expiry_sec", 60.0);
 
+    debug_ = declare_parameter<bool>("debug", false);
+    telemetry_edges_ = declare_parameter<std::vector<std::string>>(
+      "telemetry_edges", std::vector<std::string>{});
+
     buffer_active_ = !static_relations_.empty();  // static 관계 없으면 버퍼 적재 생략(리소스)
 
     auto tf_qos = rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(depth)))
@@ -149,6 +155,9 @@ public:
     pub_collision_ = create_publisher<M::TfProblemSet>("~/tf_collision", latched);
     pub_static_ = create_publisher<M::TfProblemSet>("~/static_tf", latched);
     pub_dynamic_ = create_publisher<M::TfProblemSet>("~/dynamic_tf", latched);
+    if (debug_) {
+      pub_telemetry_ = create_publisher<M::TfTelemetry>("~/telemetry", rclcpp::QoS(10));
+    }
 
     srv_history_ = create_service<w_tf_monitor_msgs::srv::GetProblemHistory>(
       "~/get_problem_history",
@@ -170,9 +179,9 @@ public:
     RCLCPP_INFO(
       get_logger(),
       "tf_problem_monitor 시작: period=%.1fs warmup=%.1fs hz_margin=%.1f delay_margin=%.1fms "
-      "static_relations=%zu buffer=%s",
+      "static_relations=%zu buffer=%s debug=%s",
       report_period_sec_, warmup_sec_, hz_margin_, delay_margin_ms_,
-      static_relations_.size(), buffer_active_ ? "on" : "off");
+      static_relations_.size(), buffer_active_ ? "on" : "off", debug_ ? "on" : "off");
   }
 
 private:
@@ -325,6 +334,8 @@ private:
     publish_set(pub_collision_, Cat::Collision, now_ns);
     publish_set(pub_static_, Cat::Static, now_ns);
     publish_set(pub_dynamic_, Cat::Dynamic, now_ns);
+
+    if (debug_ && pub_telemetry_) {publish_telemetry(now_ns, elapsed);}
 
     // 주기 누적 리셋 + churn 만료
     const int64_t expiry_ns = static_cast<int64_t>(stream_expiry_sec_ * 1e9);
@@ -560,6 +571,90 @@ private:
     pub->publish(set);
   }
 
+  // ───────────────────────── 텔레메트리(debug) ─────────────────────────
+  // edge에 해당하는 스트림: 이번 주기 수신 많은 것 우선, 없으면 학습된 것
+  const StreamStat * find_stream_for_edge(const std::string & edge) const
+  {
+    const StreamStat * best = nullptr;
+    for (const auto & [k, s] : streams_) {
+      if (s.is_static || s.edge != edge) {continue;}
+      if (!best ||
+        s.count_period > best->count_period ||
+        (best->count_period == 0 && s.learned && !best->learned))
+      {
+        best = &s;
+      }
+    }
+    return best;
+  }
+
+  void publish_telemetry(int64_t now_ns, double elapsed)
+  {
+    // 슬롯 목록: config 지정 시 그 순서 고정, 아니면 all-mode 슬롯 예약(append-only)
+    std::vector<std::string> * slots;
+    if (!telemetry_edges_.empty()) {
+      slots = &telemetry_edges_;
+    } else {
+      for (const auto & [k, s] : streams_) {
+        if (s.is_static) {continue;}
+        if (std::find(telemetry_slots_.begin(), telemetry_slots_.end(), s.edge) ==
+          telemetry_slots_.end())
+        {
+          telemetry_slots_.push_back(s.edge);
+        }
+      }
+      slots = &telemetry_slots_;
+    }
+
+    M::TfTelemetry msg;
+    msg.header.stamp = rclcpp::Time(now_ns);
+    double min_hzh = std::numeric_limits<double>::infinity();
+    double min_dh = std::numeric_limits<double>::infinity();
+    double worst_crit = std::numeric_limits<double>::infinity();
+    std::string worst;
+    uint32_t present_n = 0;
+
+    for (const auto & edge : *slots) {
+      M::TfStreamTelemetry t;
+      t.edge = edge;
+      const StreamStat * s = find_stream_for_edge(edge);
+      if (s) {
+        t.publisher_node = s->node;
+        t.present = (s->count_period > 0);
+        t.learned = s->learned;
+        t.current_hz = s->count_period / elapsed;
+        t.current_delay_ms = s->delay_max;
+        t.pub_pipeline_max_ms = s->pub_max;
+        t.transport_max_ms = (s->tr_max > 0.0) ? disp(s->tr_max) : 0.0;
+        t.exec_max_ms = s->exec_max;
+        t.nominal_hz = s->nominal_hz;
+        t.nominal_delay_ms = s->nominal_delay_ms;
+        t.count = s->count_period;
+        if (s->learned) {
+          t.hz_headroom = t.current_hz - (s->nominal_hz - hz_margin_);
+          const double cur_delay = (s->count_period > 0) ? s->delay_max : 0.0;
+          t.delay_headroom_ms = (s->nominal_delay_ms + delay_margin_ms_) - cur_delay;
+          min_hzh = std::min(min_hzh, t.hz_headroom);
+          min_dh = std::min(min_dh, t.delay_headroom_ms);
+          // hz/delay를 마진 대비 정규화(남은 비율)해 통합 비교 → 진짜 최악 edge
+          const double hf = t.hz_headroom / std::max(1e-9, hz_margin_);
+          const double df = t.delay_headroom_ms / std::max(1e-9, delay_margin_ms_);
+          const double crit = std::min(hf, df);
+          if (crit < worst_crit) {worst_crit = crit; worst = edge;}
+        }
+        if (t.present) {++present_n;}
+      } else {
+        t.present = false; t.learned = false;  // 슬롯만 존재(아직/전혀 미발행)
+      }
+      msg.streams.push_back(t);
+    }
+    msg.min_hz_headroom = std::isinf(min_hzh) ? 0.0 : min_hzh;
+    msg.min_delay_headroom_ms = std::isinf(min_dh) ? 0.0 : min_dh;
+    msg.worst_edge = worst;
+    msg.num_streams = present_n;
+    pub_telemetry_->publish(msg);
+  }
+
   // ───────────────────────── 서비스 ─────────────────────────
   void on_history(
     const std::shared_ptr<w_tf_monitor_msgs::srv::GetProblemHistory::Request> req,
@@ -605,6 +700,9 @@ private:
   size_t history_capacity_ {256};
   double stream_expiry_sec_ {60.0};
   bool buffer_active_ {false};
+  bool debug_ {false};
+  std::vector<std::string> telemetry_edges_;
+  std::vector<std::string> telemetry_slots_;
 
   rclcpp::Clock clock_ {RCL_SYSTEM_TIME};
   int64_t node_start_ns_ {0};
@@ -612,6 +710,7 @@ private:
 
   rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr sub_tf_, sub_static_;
   rclcpp::Publisher<M::TfProblemSet>::SharedPtr pub_collision_, pub_static_, pub_dynamic_;
+  rclcpp::Publisher<M::TfTelemetry>::SharedPtr pub_telemetry_;
   rclcpp::Service<w_tf_monitor_msgs::srv::GetProblemHistory>::SharedPtr srv_history_;
   rclcpp::TimerBase::SharedPtr gid_timer_, report_timer_;
 

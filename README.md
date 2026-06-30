@@ -128,6 +128,32 @@ ros2 service call /tf_problem_monitor/get_problem_history \
 | 4 | `DYNAMIC_DELAY` | max delay가 학습 nominal + `delay_margin_ms` 초과 |
 | 5 | `STATIC_MISSING` | config 지정했으나 한 번도 공급/조회 안 됨(오설정·노드 미기동) |
 
+### 평상시 텔레메트리 (`debug:=true`) — plot/튜닝용
+
+문제일 때만 알리는 것과 별개로, **평소 얼마나 임계에 가까운지**를 plot하려면 `debug:=true`.
+매 주기 `~/telemetry`(`TfTelemetry`)로 현재값·학습 nominal·**headroom**(임계까지 여유)을 발행한다.
+기본 off라 운영엔 부하 0이며, 측정은 이미 하던 것을 노출만 한다(단일 스레드 유지).
+
+```bash
+ros2 run w_tf_monitor tf_problem_monitor --ros-args -p debug:=true \
+  -p "telemetry_edges:=['odom->base_footprint','map->odom']"
+```
+
+- **고정 슬롯**: `telemetry_edges` 순서대로 `streams[i]`가 **불변**으로 매핑된다 → 런타임에 다른
+  edge가 생기고 죽어도 인덱스가 안 밀리고, PlotJuggler에서 보던 series가 끊기지 않는다.
+  (비우면 all-mode: 발견 순서로 슬롯 예약. 안정성·탐색 편의상 **명시 권장**.)
+- 설정한 edge가 미발행이면 그 슬롯은 `present=false`, `current_hz=0`으로 남아 **죽음이 한눈에**.
+- **headroom**: `hz_headroom`, `delay_headroom_ms`가 0으로 수렴 → "곧 터진다". 음수면 그 항목 트립.
+- **index-안정 요약 스칼라**: `min_hz_headroom`, `min_delay_headroom_ms`, `worst_edge`(hz/delay를
+  마진 대비 정규화해 통합 비교한 진짜 최악 edge), `num_streams`. 한 줄만 띄워 전체 헬스 추적.
+
+```bash
+# PlotJuggler 예
+#   telemetry/min_delay_headroom_ms                 (전체 헬스 한 줄, index-안정)
+#   telemetry/streams.0/current_delay_ms, nominal_delay_ms   (슬롯0 추세 vs 기준)
+#   telemetry/streams.0/delay_headroom_ms                    (슬롯0 여유)
+```
+
 ### 판정 모델 — 학습 nominal로부터의 절대 편차
 
 기동 후 `baseline.warmup_sec`(기본 10초)는 **판정 보류 + nominal 학습**(시스템 안정화 겸용).

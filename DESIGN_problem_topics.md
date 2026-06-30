@@ -215,6 +215,19 @@ uint32  dropped_count # 상한 초과로 버려진 오래된 건수
 "모든 동적 tf"를 보면 발행이 끊긴 프레임이 목록에 영구 잔류한다. 끊김 자체는 RATE 문제지만,
 일정 시간 후 **last-seen 만료로 stale 표시**(목록 무한 증가 방지).
 
+### 5.5 평상시 텔레메트리 (`debug`) — plot/튜닝
+문제 스냅샷은 이진적(문제/침묵)이라 "임계에 얼마나 가까운지"가 안 보인다. `debug:=true`면 매 주기
+`~/telemetry`(`TfTelemetry`)로 현재값·학습 nominal·**headroom**을 발행한다(기본 off, 측정은 기존 것을
+재사용 → 단일 스레드 유지, 추가 측정 없음).
+- **고정 슬롯 배열**: `telemetry_edges`(config) 순서대로 `streams[i]`가 불변 매핑 → 런타임 추가/삭제·
+  재실행에도 인덱스가 안 흔들려 PlotJuggler series가 끊기지 않는다. 미발행 edge는 `present=false`로
+  슬롯 유지(죽음 가시화). 비우면 all-mode(발견 순서 슬롯 예약).
+  - 설계 근거: edge별 개별 토픽(토픽 폭증)·배열 인덱스 불안정 둘 다 회피. "이름 대신 고정 위치"로 해결.
+- **headroom**: `hz_headroom = cur_hz − (nominal_hz − hz_margin)`,
+  `delay_headroom_ms = (nominal_delay + delay_margin) − cur_delay`. 0 수렴 = 임박, 음수 = 트립.
+- **index-안정 요약 스칼라**: `min_hz_headroom`, `min_delay_headroom_ms`, `worst_edge`(hz/delay를
+  마진 대비 정규화해 통합 비교한 최악 edge), `num_streams`.
+
 ---
 
 ## 6. config 신설 키 (초안)
@@ -234,6 +247,8 @@ dynamic_tf:
 baseline:
   warmup_sec: 10.0
   freeze_after_warmup: true
+debug: false                       # true면 ~/telemetry 발행(plot/튜닝)
+telemetry_edges: ["odom->base_footprint", "map->odom"]  # 고정 슬롯 순서(비우면 all-mode)
 clock:
   offset_correction: true         # 표시 전용(판정엔 상쇄로 불요)
 history:
