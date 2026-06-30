@@ -60,7 +60,8 @@ Cat cat_of(uint8_t type)
   switch (type) {
     case Problem::TYPE_COLLISION: return Cat::Collision;
     case Problem::TYPE_STATIC_LOST:
-    case Problem::TYPE_STATIC_CHANGED: return Cat::Static;
+    case Problem::TYPE_STATIC_CHANGED:
+    case Problem::TYPE_STATIC_MISSING: return Cat::Static;
     default: return Cat::Dynamic;
   }
 }
@@ -112,6 +113,7 @@ public:
     static_relations_ = declare_parameter<std::vector<std::string>>(
       "static_tf.relations", std::vector<std::string>{});
     static_detect_change_ = declare_parameter<bool>("static_tf.detect_value_change", true);
+    static_debounce_ = declare_parameter<int>("static_tf.debounce_count", 2);
     for (const auto & r : static_relations_) {relations_set_.insert(r);}
 
     hz_margin_ = declare_parameter<double>("dynamic_tf.hz_margin", 10.0);
@@ -245,6 +247,9 @@ private:
         }
       }
       if (!s.learned && !is_static) {++s.warmup_count;}
+
+      // 공급자 추적 (a: liveness 기반 LOST/MISSING) — 직접 static edge → 발행 GID
+      if (is_static) {edge_provider_gids_[edge].insert(gid);}
 
       // static 값 추적 (LOST 판정용 버퍼 적재 + CHANGED 비교)
       if (is_static && buffer_active_) {
@@ -414,25 +419,57 @@ private:
     }
   }
 
-  void detect_static(int64_t /*now_ns*/, std::unordered_map<std::string, Problem> & cand)
+  void detect_static(int64_t now_ns, std::unordered_map<std::string, Problem> & cand)
   {
+    // 현재 살아있는 /tf_static 발행자 GID 집합 (그래프 조회)
+    std::unordered_set<std::string> live;
+    for (const auto & ep : get_publishers_info_by_topic(tf_static_topic_)) {
+      const auto & g = ep.endpoint_gid();
+      static const char * h = "0123456789abcdef";
+      std::string s(2 * g.size(), '0');
+      for (size_t i = 0; i < g.size(); ++i) {
+        s[2 * i] = h[(g[i] >> 4) & 0xF]; s[2 * i + 1] = h[g[i] & 0xF];
+      }
+      live.insert(s);
+    }
+    const bool warmed = (now_ns - node_start_ns_) >= static_cast<int64_t>(warmup_sec_ * 1e9);
+
     for (const auto & rel : static_relations_) {
       const auto pos = rel.find("->");
       if (pos == std::string::npos) {continue;}
       const std::string parent = rel.substr(0, pos);
       const std::string child = rel.substr(pos + 2);
 
-      bool ok = false;
-      if (buffer_active_) {
-        ok = buffer_.canTransform(parent, child, tf2::TimePointZero);
-      }
-      if (ok) {ever_ok_.insert(rel);}
+      auto pit = edge_provider_gids_.find(rel);
+      const bool has_provider = (pit != edge_provider_gids_.end() && !pit->second.empty());
 
-      // LOST: 한 번이라도 조회됐었는데 지금 안 됨
-      if (!ok && ever_ok_.count(rel)) {
+      if (has_provider) {
+        // (a) 직접 static edge: 공급자 GID 중 살아있는 게 하나라도 있나
+        bool any_live = false;
+        for (const auto & g : pit->second) {if (live.count(g)) {any_live = true; break;}}
+        if (!any_live) {  // 한 번 공급됐으나 공급자 전멸 → LOST
+          Problem p;
+          p.id = rel; p.type = Problem::TYPE_STATIC_LOST; p.severity = Problem::SEV_ERROR;
+          p.edge = rel;
+          p.detail = "static 공급자 전멸(새 노드는 이 관계를 못 받음)";
+          cand[std::to_string(p.type) + "|" + p.id] = p;
+        }
+        continue;
+      }
+
+      // 직접 공급자 없음 → 다홉(chain)일 수 있으니 버퍼 canTransform 폴백
+      bool ok = false;
+      if (buffer_active_) {ok = buffer_.canTransform(parent, child, tf2::TimePointZero);}
+      if (ok) {ever_ok_.insert(rel); continue;}
+      if (ever_ok_.count(rel)) {  // 체인으로 조회되던게 끊김 → LOST
         Problem p;
         p.id = rel; p.type = Problem::TYPE_STATIC_LOST; p.severity = Problem::SEV_ERROR;
-        p.edge = rel; p.detail = "이전엔 조회되던 static 관계가 조회 불가";
+        p.edge = rel; p.detail = "이전엔 조회되던 static 관계가 조회 불가(체인 끊김)";
+        cand[std::to_string(p.type) + "|" + p.id] = p;
+      } else if (warmed) {  // 한 번도 성립 못함(공급자도 체인도 없음) → MISSING
+        Problem p;
+        p.id = rel; p.type = Problem::TYPE_STATIC_MISSING; p.severity = Problem::SEV_ERROR;
+        p.edge = rel; p.detail = "config 지정 static 관계가 한 번도 공급/조회되지 않음(오설정·노드 미기동)";
         cand[std::to_string(p.type) + "|" + p.id] = p;
       }
     }
@@ -448,10 +485,14 @@ private:
 
   int debounce_for(uint8_t type) const
   {
-    switch (cat_of(type)) {
-      case Cat::Collision: return std::max(1, collision_debounce_);
-      case Cat::Dynamic: return std::max(1, dynamic_debounce_);
-      case Cat::Static: return 1;  // LOST/CHANGED는 즉시 반영
+    switch (type) {
+      case Problem::TYPE_COLLISION: return std::max(1, collision_debounce_);
+      case Problem::TYPE_DYNAMIC_RATE:
+      case Problem::TYPE_DYNAMIC_DELAY: return std::max(1, dynamic_debounce_);
+      case Problem::TYPE_STATIC_CHANGED: return 1;  // 이벤트성 → 즉시 반영
+      // LOST/MISSING: 디스커버리 지연·재시작 공백 흡수
+      case Problem::TYPE_STATIC_LOST:
+      case Problem::TYPE_STATIC_MISSING: return std::max(1, static_debounce_);
     }
     return 1;
   }
@@ -552,6 +593,7 @@ private:
   int collision_debounce_ {3};
   std::vector<std::string> static_relations_;
   bool static_detect_change_ {true};
+  int static_debounce_ {2};
   double hz_margin_ {10.0}, delay_margin_ms_ {20.0};
   int dynamic_debounce_ {3};
   double warmup_sec_ {10.0};
@@ -582,6 +624,7 @@ private:
   // static
   std::unordered_set<std::string> relations_set_ {};
   std::unordered_set<std::string> ever_ok_;
+  std::unordered_map<std::string, std::unordered_set<std::string>> edge_provider_gids_;
   std::unordered_map<std::string, geometry_msgs::msg::Transform> static_vals_;
   std::unordered_map<std::string, std::string> pending_static_changed_;
 

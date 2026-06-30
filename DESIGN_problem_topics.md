@@ -122,6 +122,7 @@ uint8 TYPE_STATIC_LOST  = 1
 uint8 TYPE_STATIC_CHANGED = 2
 uint8 TYPE_DYNAMIC_RATE  = 3
 uint8 TYPE_DYNAMIC_DELAY = 4
+uint8 TYPE_STATIC_MISSING = 5
 
 uint8 SEV_WARN  = 1
 uint8 SEV_ERROR = 2
@@ -159,7 +160,7 @@ uint32          total_count   # 런타임 누적 (해제돼도 유지)
 | 토픽 | 담는 type |
 |---|---|
 | `/tf_monitor/tf_collision` | TYPE_COLLISION |
-| `/tf_monitor/static_tf`    | TYPE_STATIC_LOST / TYPE_STATIC_CHANGED |
+| `/tf_monitor/static_tf`    | TYPE_STATIC_LOST / TYPE_STATIC_CHANGED / TYPE_STATIC_MISSING |
 | `/tf_monitor/dynamic_tf`   | TYPE_DYNAMIC_RATE / TYPE_DYNAMIC_DELAY |
 
 ### 4.4 이력 서비스 (통합 1개) `GetProblemHistory.srv`
@@ -185,12 +186,24 @@ uint32  dropped_count # 상한 초과로 버려진 오래된 건수
 - `nodes[]` = 경합 노드 목록. `occurrence_count` = 누적 발생.
 - 해제 시 active=false로 스냅샷에서 제외, `total_count` 유지, 서비스 이력에 남김.
 
-### 5.2 정적 (STATIC)
-- **config `relations`에 지정한 관계만** 검사(tf2 버퍼 lookup).
-- `STATIC_LOST`: 이전에 조회되던 관계가 조회 불가 상태로 전환.
+### 5.2 정적 (STATIC) — 공급자 생존(liveness) 기반
+- **config `relations`에 지정한 관계만** 검사.
+- **공급자 추적**: `/tf_static` 수신 시 `edge → 발행 GID`를 기록. 매 주기
+  `get_publishers_info_by_topic("/tf_static")`로 살아있는 발행자 GID 집합을 얻어 비교.
+- `STATIC_LOST`(liveness): 한 번 공급됐던 관계인데 **공급자 GID가 그래프에서 전멸** →
+  새로 뜨는 노드는 이 static을 받을 수 없음. (tf2 버퍼는 static을 영구 보존하므로
+  `canTransform`만으로는 LOST를 절대 못 잡는다 — 그래서 liveness로 판정.)
+  - 다홉(체인) 관계처럼 직접 공급자가 없는 경우만 `canTransform` 폴백으로 LOST 판정.
+- `STATIC_MISSING`: config에 지정했으나 **한 번도 공급/조회된 적 없음**(워밍업 경과 후) →
+  오설정 또는 발행 노드 미기동. (LOST는 "있다 사라짐", MISSING은 "처음부터 없음".)
 - `STATIC_CHANGED`(`detect_value_change: true`): 불변이어야 할 static 값이 런타임에 바뀜
-  (노드 재시작 등으로 다른 값 재발행) → 조용한 변경 감지.
+  (노드 재시작 등으로 다른 값 재발행) → 조용한 변경 감지(이벤트성, 1주기 후 자동 해제).
 - 같은 static을 둘이 다른 값으로 발행 = 충돌과 겹침(type만 COLLISION으로 분류).
+
+> **LOST 감지 지연 특성(중요)**: liveness는 미들웨어의 참가자 생존 타임아웃에 의존한다.
+> 노드가 **정상 종료**하면 undiscovery가 빨라 ~1초 내 LOST. **하드 크래시(`kill -9`)** 는
+> 종료 통보가 없어 DDS/Zenoh lease가 만료될 때까지(수~십 초) 그래프에 남아 LOST가 늦다.
+> `static_tf.debounce_count`(기본 2)로 디스커버리 지연·재시작 공백의 거짓 LOST를 흡수한다.
 
 ### 5.3 동적 (DYNAMIC)
 - 발행 중인 **모든 동적 tf** 대상.
@@ -212,6 +225,7 @@ collision:
 static_tf:
   relations: ["map->odom"]        # 검사할 static 관계 (이것만)
   detect_value_change: true
+  debounce_count: 2               # LOST/MISSING 디바운스(CHANGED는 이벤트성이라 즉시)
 dynamic_tf:
   hz_margin: 10.0                 # nominal hz 에서 이만큼↓ → DYNAMIC_RATE
   delay_margin_ms: 20.0           # nominal delay 에서 이만큼↑ → DYNAMIC_DELAY
