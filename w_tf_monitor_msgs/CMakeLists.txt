@@ -12,6 +12,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   msg/SocketDiag.msg
   msg/TfAnomalyEvent.msg
   msg/TfMonitorReport.msg
+  msg/TfProbeSample.msg
   DEPENDENCIES builtin_interfaces
 )
 

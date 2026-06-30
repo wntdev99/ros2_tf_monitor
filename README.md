@@ -53,6 +53,33 @@ ros2 run w_tf_monitor tf_monitor_node --ros-args -p verbose:=true
 | `transport_diag` | `true` | `ss` 기반 소켓 진단(R7) on/off |
 | `queue_warn_bytes` | `4096` | Send-Q/Recv-Q 적체 경고 기준 |
 
+## 단일 edge 정밀 측정: `tf_probe`
+
+메인 노드는 모든 edge를 한 스레드에서 집계하므로 `executor_ms`(콜백 pickup)가 자기 부하에
+흔들린다. **하나의 edge만 정밀하게** 보려면 격리 노드 `tf_probe`를 쓴다 — 구독이 `/tf` 하나뿐이고
+콜백이 "대상 edge 필터 + 계산 + 발행"만 해 executor 경합이 최소다. **매 수신 메시지마다 1건**
+(`/tf_probe/sample`, `TfProbeSample`) 발행한다.
+
+```bash
+ros2 run w_tf_monitor tf_probe --ros-args \
+  -p parent_frame:=odom -p child_frame:=base_link \
+  -p window:=100 -p decimate:=1
+# 플로팅
+ros2 run plotjuggler plotjuggler   # /tf_probe/sample 구독 → inst_hz / transport_ms / total_ms / rate_jitter_ms ...
+```
+
+| 파라미터 | 기본 | 의미 |
+|---|---|---|
+| `parent_frame` / `child_frame` | (필수) | 측정할 직접 edge |
+| `window` | `100` | 롤링 평균/지터 표본 수 |
+| `decimate` | `1` | N개당 1건만 발행(측정·카운트는 매 메시지). 초고주파 edge에서만 상향 |
+| `include_static` | `true` | `/tf_static`도 구독 |
+
+`TfProbeSample`: 순간값(`inst_hz`, `pub_pipeline_ms`/`transport_ms`/`executor_ms`/`total_ms`,
+`inter_arrival_ms`, `seq`) + 롤링 추세(`rate_hz_avg`, `rate_jitter_ms`, `transport_avg_ms`,
+`transport_max_ms`, `count`, `lost`). 단일 메시지 토픽이라 PlotJuggler에서 **배열 인덱스 문제 없이**
+안정 스칼라 시계열로 바로 그려진다.
+
 ### 필드 단위 규약
 
 메시지 필드 단위는 접미사로 표기한다: **`_ms`=밀리초, `_us`=마이크로초, `_hz`=Hz,
