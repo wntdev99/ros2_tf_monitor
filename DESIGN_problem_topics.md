@@ -1,0 +1,236 @@
+# 설계 확정본 — TF 문제 감지/통지 (collision · static · dynamic)
+
+> 브랜치: `rmw_zenohd-devel` (기존 `rmw_zenohd` 코드와 분리 작업)
+> 상태: **설계 확정 / 구현 전**. diagnostics 연동은 전 기능 설계·검증 완료 후 **최후에** 구현.
+> 본 문서는 구현 착수 전 합의된 스펙의 박제본이다.
+
+---
+
+## 0. 목적과 범위
+
+ROS 2 Jazzy + **rmw_zenoh** 환경에서 `/tf`·`/tf_static`을 모니터링하여 세 부류의 문제를
+감지하고, 각 부류를 **전용 토픽으로 현재 상태(스냅샷)** 통지하며, **과거 이력은 서비스**로
+조회한다. 기존 `w_tf_monitor`(report/summary 계열)와 충돌하지 않는 **신규 토픽/메시지/서비스**로
+추가한다.
+
+세 부류:
+1. **충돌(COLLISION)** — 같은 edge를 둘 이상의 노드/GID가 동시에 발행.
+2. **정적(STATIC)** — config 지정 관계만 검사. 조회되던 static이 끊김 / 불변값이 변경됨.
+3. **동적(DYNAMIC)** — 발행 중인 모든 동적 tf. 발행률 저하 / 지연 초과.
+
+---
+
+## 1. 핵심 원칙
+
+### 1.1 상태 토픽 = 배열 스냅샷 (개별 이벤트 ❌)
+문제를 **한 건씩** publish하면 산발적 이벤트 스트림이 되어, 소비자가 "지금 활성 문제 전부"를
+재조립해야 한다. 그래서 **`TfProblem`은 원소 타입**이고, 토픽은 그 배열을 담은 **컨테이너 스냅샷**을
+나른다.
+
+- 매 report 주기마다 **활성 문제 전체**를 담은 메시지 1건 발행 (사용자 결정: 매 주기 = 하트비트 겸용).
+- **latched(transient_local)**: 새 구독자도 즉시 현재 전체 스냅샷 수신.
+- `header.stamp`가 곧 하트비트 — 갱신이 멈추면 모니터가 죽은 것.
+
+### 1.2 현재 상태(토픽) vs 과거 이력(서비스)
+- **토픽** = 항상 흐르는 *현재 게이지*(가볍게). 해제된 문제는 다음 스냅샷에서 빠진다.
+- **서비스** = 필요할 때만 *과거 로그* 조회. 해제분 포함, **링버퍼 상한**.
+- `total_count`(누적)는 문제가 해제돼도 유지된다. `current_count`만 줄어든다.
+
+### 1.3 디바운스(떨림 방지)
+표본 1건이 나쁘다고 즉시 active로 올리면 토픽이 깜빡인다(플래핑). **연속 N회 위반 시 active,
+연속 N회 정상 시 해제**(`debounce_count`). 경계에서의 진동을 흡수한다.
+
+---
+
+## 2. 측정 정의 (4-타임스탬프)
+
+| 기호 | 의미 | 시계 |
+|---|---|---|
+| t0 | `header.stamp` (데이터 생성) | 발행 머신 |
+| t1 | `source_timestamp` (zenoh put) | 발행 머신 |
+| t2 | `received_timestamp` (로컬 수신) | 수신 머신 |
+| t3 | 콜백 `now()` (executor pickup) | 수신 머신 |
+
+레이어 분해:
+```
+pub_pipeline = t1 - t0      (발행측 파이프라인, 머신간)
+transport    = t2 - t1      (zenoh 전송)
+exec         = t3 - t2      (★모니터 executor pickup — 2.3 참조)
+```
+
+### 2.1 동적 판정에 쓰는 delay = pub + transport
+```
+delay = t2 - t0 = pub_pipeline + transport
+```
+**transport는 이미 포함된다.** exec만 의도적으로 제외한다(2.3). "노드에 실제로 도달하기까지"의
+지연이 곧 이 값이다.
+
+### 2.2 발행률(hz)
+수신(t2) **inter-arrival** 기준 → exec(t3-t2)가 자동 제외된다. 오프셋 불변(같은 수신 시계끼리의 차).
+
+### 2.3 exec는 "모니터 자신의" pickup — 판정 제외, 진단 첨부
+`exec = t3 - t2`는 **모니터의 executor가 콜백을 집어든 시각**으로 잰 값이다. 실제 그 tf를 쓰는
+소비 노드의 exec 지연과 **무관**하다. 따라서:
+- **판정에서 제외**(모니터가 바빠도 tf에 죄를 씌우지 않음).
+- **진단용으로는 첨부**: `exec_max`가 크면 "모니터 과부하 → 이 순간 측정 타이밍 자체를 의심하라"는
+  신호. 메시지 주석에 그렇게 라벨한다.
+
+### 2.4 한계: 모니터는 "자기 자신에게 도달하는" delay를 잰다
+transport는 *발행자 → 모니터* 구간이다. 모니터가 .202에 있고 소비 노드가 .201이면 그쪽 transport는
+다르다. **회피 불가한 물리적 사실.**
+→ 운영 원칙: **delay를 정확히 보려면 그 tf를 실제로 쓰는 머신에 모니터를 둔다(머신당 1개 권장).**
+
+---
+
+## 3. 판정 모델 — "학습 nominal로부터의 절대 편차"
+
+`hz`·`delay` 임계는 **절대 % 가 아니라, 학습한 평소값(nominal)에서 절대 마진만큼 벗어남**으로
+판정한다.
+
+```
+DYNAMIC_RATE  : current_hz    <  nominal_hz    - hz_margin        (예: nominal 50 - 10 = 40 미만)
+DYNAMIC_DELAY : current_delay >  nominal_delay + delay_margin_ms  (예: nominal 5 + 20 = 25ms 초과)
+```
+
+**이 모델을 고른 이유:**
+- nominal을 edge별로 자동 학습하므로 **"모든 동적 tf"를 일일이 설정할 필요가 없다.** 전역 마진 하나면 끝.
+- 마진이 절대값이라 **예측 가능**하고, 작은 nominal에서 %가 떨리던 문제가 없다.
+
+### 3.1 워밍업 / nominal 고정
+- **`warmup_sec`(기본 10초)**: 기동 직후 이 구간은 **판정 보류 + nominal 학습**. 다른 노드들의
+  안정화 시간도 겸한다.
+- **`freeze_after_warmup: true`**: 학습한 nominal을 **고정**. 서서히 악화되는 열화를 잡기 위함
+  (갱신형은 기준이 같이 끌려가 "개구리 삶기"가 됨). 재학습은 서비스/파라미터로 수동 트리거.
+
+### 3.2 clock offset — 판정엔 자동 상쇄, 표시만 자동 보정
+- 판정이 "nominal 대비 편차"이므로 현재·nominal **둘 다 같은 오프셋을 담고 있어 빼는 순간 상쇄**된다.
+  → **판정에 오프셋 보정 불필요.**
+- 보정은 **사람이 읽는 절대 ms 표시**용으로만: 윈도우 내 **`min(t2 - t1)`** 을 오프셋 추정치로 자동
+  산출해 뺀다(음수 transport 방지). 고정 숫자가 아니라 자동.
+- NTP/PTP 재동기로 오프셋이 급변하면 nominal 무효 → `min(t2-t1)` 급변 감지 시 자동 re-baseline.
+- 근본 해결: .201/.202 간 chrony/PTP 시간동기(별도 운영 항목).
+
+---
+
+## 4. 메시지 / 서비스 인터페이스 (신규, `w_tf_monitor_msgs`)
+
+### 4.1 원소 타입 `TfProblem.msg`
+```
+# 단위: *_ms=밀리초, *_hz=Hz
+uint8 TYPE_COLLISION    = 0
+uint8 TYPE_STATIC_LOST  = 1
+uint8 TYPE_STATIC_CHANGED = 2
+uint8 TYPE_DYNAMIC_RATE  = 3
+uint8 TYPE_DYNAMIC_DELAY = 4
+
+uint8 SEV_WARN  = 1
+uint8 SEV_ERROR = 2
+
+string  id                   # 안정적 키 (예: edge 문자열) — 토픽 갱신·서비스 로그 상관용
+uint8   type
+uint8   severity
+string  edge                 # "parent->child"
+string[] nodes               # 관련 노드 (충돌이면 경합 노드들)
+builtin_interfaces/Time first_seen
+builtin_interfaces/Time last_seen
+bool    active
+uint32  occurrence_count     # 이 문제의 누적 발생 횟수
+string  detail               # 사람이 읽는 한 줄
+
+# ── 레이어 분해 (동적 문제에서 채움, 그 외 0) ──
+float64 pub_pipeline_max_ms  # t1-t0  발행측 파이프라인 (실측, 머신간)
+float64 transport_max_ms     # t2-t1  zenoh 전송 (실측)
+float64 exec_max_ms          # t3-t2  ★모니터 executor pickup (실제 소비노드 아님)
+float64 total_max_ms         # t3-t0  참고용 합
+float64 measured_delay_ms    # 판정에 쓴 값 = pub+transport, nominal 대비
+float64 nominal_hz           # 학습된 평소 발행률 (맥락)
+float64 nominal_delay_ms     # 학습된 평소 지연 (맥락)
+```
+
+### 4.2 컨테이너(스냅샷) — 3개 토픽 공통 골격 `TfProblemSet.msg`
+```
+std_msgs/Header header       # stamp = 하트비트(이 시각 기준 스냅샷)
+TfProblem[]     problems     # 지금 이 순간 활성 문제 전부
+uint32          current_count # = problems.size()
+uint32          total_count   # 런타임 누적 (해제돼도 유지)
+```
+
+### 4.3 토픽 3종 (모두 `TfProblemSet`, latched, 매 주기 스냅샷)
+| 토픽 | 담는 type |
+|---|---|
+| `/tf_monitor/tf_collision` | TYPE_COLLISION |
+| `/tf_monitor/static_tf`    | TYPE_STATIC_LOST / TYPE_STATIC_CHANGED |
+| `/tf_monitor/dynamic_tf`   | TYPE_DYNAMIC_RATE / TYPE_DYNAMIC_DELAY |
+
+### 4.4 이력 서비스 (통합 1개) `GetProblemHistory.srv`
+```
+# request
+uint8   type_filter   # 255 = 전체
+string  edge_filter   # "" = 전체
+---
+# response
+TfProblem[] history   # 해제분 포함 (링버퍼 상한 내)
+uint32  total_count
+uint32  dropped_count # 상한 초과로 버려진 오래된 건수
+```
+
+---
+
+## 5. 기능별 판정 규칙
+
+### 5.1 충돌 (COLLISION)
+- 같은 edge(`parent->child`)를 **2개 이상의 서로 다른 GID/노드**가 발행하면 충돌.
+- "동시에"의 정의: **같은 report 주기 내 둘 다 활성**(별도 윈도우 없이 주기로 단순화). 필요 시
+  `collision_window_ms`로 세분화 가능.
+- `nodes[]` = 경합 노드 목록. `occurrence_count` = 누적 발생.
+- 해제 시 active=false로 스냅샷에서 제외, `total_count` 유지, 서비스 이력에 남김.
+
+### 5.2 정적 (STATIC)
+- **config `relations`에 지정한 관계만** 검사(tf2 버퍼 lookup).
+- `STATIC_LOST`: 이전에 조회되던 관계가 조회 불가 상태로 전환.
+- `STATIC_CHANGED`(`detect_value_change: true`): 불변이어야 할 static 값이 런타임에 바뀜
+  (노드 재시작 등으로 다른 값 재발행) → 조용한 변경 감지.
+- 같은 static을 둘이 다른 값으로 발행 = 충돌과 겹침(type만 COLLISION으로 분류).
+
+### 5.3 동적 (DYNAMIC)
+- 발행 중인 **모든 동적 tf** 대상.
+- 워밍업 후 각 edge nominal_hz / nominal_delay 고정.
+- `DYNAMIC_RATE` / `DYNAMIC_DELAY` 판정은 3장 모델.
+- 문제 레코드에 pub/transport/exec **max** 첨부(병목 위치 식별).
+
+### 5.4 프레임 churn 만료
+"모든 동적 tf"를 보면 발행이 끊긴 프레임이 목록에 영구 잔류한다. 끊김 자체는 RATE 문제지만,
+일정 시간 후 **last-seen 만료로 stale 표시**(목록 무한 증가 방지).
+
+---
+
+## 6. config 신설 키 (초안)
+```yaml
+collision:
+  enable: true
+  debounce_count: 3
+static_tf:
+  relations: ["map->odom"]        # 검사할 static 관계 (이것만)
+  detect_value_change: true
+dynamic_tf:
+  hz_margin: 10.0                 # nominal hz 에서 이만큼↓ → DYNAMIC_RATE
+  delay_margin_ms: 20.0           # nominal delay 에서 이만큼↑ → DYNAMIC_DELAY
+  debounce_count: 3
+  overrides: []                   # 특정 edge만 다른 마진(선택)
+baseline:
+  warmup_sec: 10.0
+  freeze_after_warmup: true
+clock:
+  offset_correction: true         # 표시 전용(판정엔 상쇄로 불요)
+history:
+  capacity: 256                   # 서비스 이력 링버퍼 상한
+```
+
+---
+
+## 7. 미해결/후속 (구현 단계에서 다룸)
+- 리소스: 단일 스레드 executor에서 `popen(ss)` 블로킹 제거(MultiThreadedExecutor+콜백그룹 또는
+  `/proc/net/tcp` 직접 파싱). 메시지당 힙 할당(gid hex/edge key) 캐시화. streams_/pubs_ 만료.
+- diagnostics(`diagnostic_aggregator`) 연동 — **최후 구현**.
+- 안전 반응용 경량 워치독(50–100ms) 및 자기 생존 하트비트 — 별도 논의.
+- 실환경(.201/.202) 통합 검증 + 시간동기(chrony/PTP).
