@@ -121,6 +121,11 @@ public:
     hz_margin_ = declare_parameter<double>("dynamic_tf.hz_margin", 10.0);
     delay_margin_ms_ = declare_parameter<double>("dynamic_tf.delay_margin_ms", 20.0);
     dynamic_debounce_ = declare_parameter<int>("dynamic_tf.debounce_count", 3);
+    // 추적 대상 edge 한정(운영 권장). 비우면 전체 동적 tf 추적(하위호환).
+    // 일시적 tf(도킹 등 BT 생성)를 오탐으로 남기지 않으려면 상시 tf만 여기 명시.
+    tracked_edges_ = declare_parameter<std::vector<std::string>>(
+      "dynamic_tf.tracked_edges", std::vector<std::string>{});
+    for (const auto & e : tracked_edges_) {tracked_set_.insert(e);}
 
     warmup_sec_ = declare_parameter<double>("baseline.warmup_sec", 10.0);
     freeze_after_warmup_ = declare_parameter<bool>("baseline.freeze_after_warmup", true);
@@ -179,9 +184,10 @@ public:
     RCLCPP_INFO(
       get_logger(),
       "tf_problem_monitor 시작: period=%.1fs warmup=%.1fs hz_margin=%.1f delay_margin=%.1fms "
-      "static_relations=%zu buffer=%s debug=%s",
+      "static_relations=%zu tracked_edges=%zu buffer=%s debug=%s",
       report_period_sec_, warmup_sec_, hz_margin_, delay_margin_ms_,
-      static_relations_.size(), buffer_active_ ? "on" : "off", debug_ ? "on" : "off");
+      static_relations_.size(), tracked_edges_.size(),
+      buffer_active_ ? "on" : "off", debug_ ? "on" : "off");
   }
 
 private:
@@ -354,6 +360,8 @@ private:
     const int64_t warmup_ns = static_cast<int64_t>(warmup_sec_ * 1e9);
     for (auto & [key, s] : streams_) {
       if (s.is_static) {continue;}
+      // 추적 대상 한정: 목록 지정 시 그 edge만(일시적 tf 오탐 방지). 비면 전체.
+      if (!tracked_set_.empty() && !tracked_set_.count(s.edge)) {continue;}
 
       // 워밍업 종료 시 nominal 고정
       if (!s.learned && (now_ns - s.first_seen_ns) >= warmup_ns) {
@@ -694,6 +702,8 @@ private:
   int static_debounce_ {2};
   double hz_margin_ {10.0}, delay_margin_ms_ {20.0};
   int dynamic_debounce_ {3};
+  std::vector<std::string> tracked_edges_;
+  std::unordered_set<std::string> tracked_set_;
   double warmup_sec_ {10.0};
   bool freeze_after_warmup_ {true};
   bool offset_correction_ {true};

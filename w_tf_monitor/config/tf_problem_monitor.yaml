@@ -20,12 +20,18 @@ tf_problem_monitor:
       detect_value_change: true # 불변이어야 할 static 값 변경(CHANGED) 감지
       debounce_count: 2         # LOST/MISSING 디바운스(CHANGED는 이벤트성이라 즉시)
 
-    # ── 동적 (모든 동적 tf: 학습 nominal에서 절대 마진 이탈) ──
+    # ── 동적 (학습 nominal에서 절대 마진 이탈) ──
     dynamic_tf:
       hz_margin: 10.0           # nominal hz 에서 이만큼↓ 떨어지면 DYNAMIC_RATE
       delay_margin_ms: 20.0     # nominal delay 에서 이만큼↑ 늘면 DYNAMIC_DELAY
                                 # (바쁜 머신은 스케줄링 지터로 빡빡할 수 있음 → 환경별 상향)
       debounce_count: 3
+      # 추적할 edge 한정(운영 권장). 비우면 전체 동적 tf 추적(하위호환).
+      # 일시적 tf(도킹 등 BT가 런타임에 생성/종료하는 tf)가 RATE 오탐으로 남지 않도록,
+      # "항상 떠 있어야 하는" 상시 tf만 여기 명시한다. (충돌 감지는 목록과 무관하게 전역)
+      tracked_edges:
+        - "odom->base_link"
+        - "map->odom"
 
     # ── 베이스라인 학습 ──
     baseline:

@@ -154,6 +154,20 @@ ros2 run w_tf_monitor tf_problem_monitor --ros-args -p debug:=true \
 #   telemetry/streams.0/delay_headroom_ms                    (슬롯0 여유)
 ```
 
+### 일시적 tf 처리 — `dynamic_tf.tracked_edges`
+
+런타임에 BT가 잠깐 만들었다 없애는 tf(도킹 시 도크 위치 등)는, 그냥 두면 발행이 끝나는 순간
+`current_hz=0`이 되어 **DYNAMIC_RATE 오탐**으로 남는다(정상 종료인데 문제로 기록됨).
+이를 막으려면 **추적할 상시 tf만 `tracked_edges`에 명시**한다.
+
+```yaml
+dynamic_tf:
+  tracked_edges: ["odom->base_link", "map->odom"]   # 이것만 RATE/DELAY/부재 추적
+```
+- 지정 시: **목록의 edge만** 동적 판정. 일시적 tf는 *언제 생기든* 무시되어 이슈로 안 남는다.
+- 비우면: 전체 동적 tf 추적(하위호환, 개발용). **운영 배포는 명시 권장**(결정적·재시작에 견고).
+- **충돌 감지는 목록과 무관하게 전역** — 예기치 않은 발행자가 끼어드는 것 자체가 문제이므로.
+
 ### 판정 모델 — 학습 nominal로부터의 절대 편차
 
 기동 후 `baseline.warmup_sec`(기본 10초)는 **판정 보류 + nominal 학습**(시스템 안정화 겸용).

@@ -206,7 +206,11 @@ uint32  dropped_count # 상한 초과로 버려진 오래된 건수
 > `static_tf.debounce_count`(기본 2)로 디스커버리 지연·재시작 공백의 거짓 LOST를 흡수한다.
 
 ### 5.3 동적 (DYNAMIC)
-- 발행 중인 **모든 동적 tf** 대상.
+- 대상 범위: `dynamic_tf.tracked_edges` 지정 시 **그 edge만**, 비우면 전체 동적 tf(하위호환).
+  - 이유: BT가 런타임에 생성/종료하는 **일시적 tf**(도킹 도크 위치 등)는 발행이 끝나면 `cur_hz=0`이
+    되어 RATE 오탐·history 오염을 일으킨다. "안정화 시 발견 집합 고정"은 *재시작 타이밍*에 취약
+    (이미 도킹 중이면 도크 tf가 박제됨)하므로, **config 명시(결정적)** 를 택했다. 운영 배포 권장.
+  - **충돌 감지는 tracked_edges와 무관하게 전역** — 예기치 않은 발행자 끼어듦 자체가 문제.
 - 워밍업 후 각 edge nominal_hz / nominal_delay 고정.
 - `DYNAMIC_RATE` / `DYNAMIC_DELAY` 판정은 3장 모델.
 - 문제 레코드에 pub/transport/exec **max** 첨부(병목 위치 식별).
@@ -243,6 +247,7 @@ dynamic_tf:
   hz_margin: 10.0                 # nominal hz 에서 이만큼↓ → DYNAMIC_RATE
   delay_margin_ms: 20.0           # nominal delay 에서 이만큼↑ → DYNAMIC_DELAY
   debounce_count: 3
+  tracked_edges: ["odom->base_link", "map->odom"]  # 추적 한정(비우면 전체). 일시 tf 오탐 방지
   overrides: []                   # 특정 edge만 다른 마진(선택)
 baseline:
   warmup_sec: 10.0
