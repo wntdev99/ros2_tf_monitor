@@ -16,14 +16,14 @@ tf_problem_monitor:
     static_tf:
       # 검사할 static 관계만 지정 (직접 static edge 권장: 센서 마운트 등)
       relations:
-        - "base_link->lidar"
+        - "base_footprint->base_link"
       detect_value_change: true # 불변이어야 할 static 값 변경(CHANGED) 감지
       debounce_count: 2         # LOST/MISSING 디바운스(CHANGED는 이벤트성이라 즉시)
 
     # ── 동적 (학습 nominal에서 절대 마진 이탈) ──
     dynamic_tf:
-      hz_margin: 10.0           # nominal hz 에서 이만큼↓ 떨어지면 DYNAMIC_RATE
-      delay_margin_ms: 20.0     # nominal delay 에서 이만큼↑ 늘면 DYNAMIC_DELAY
+      hz_margin: 3.0           # nominal hz 에서 이만큼↓ 떨어지면 DYNAMIC_RATE
+      delay_margin_ms: 100.0     # nominal delay 에서 이만큼↑ 늘면 DYNAMIC_DELAY
                                 # (바쁜 머신은 스케줄링 지터로 빡빡할 수 있음 → 환경별 상향)
       debounce_count: 3
       # 추적할 edge 한정(운영 권장). 비우면 전체 동적 tf 추적(하위호환).
@@ -39,7 +39,7 @@ tf_problem_monitor:
       freeze_after_warmup: true # 학습 후 nominal 고정(서서히 악화되는 열화 포착)
 
     # ── 평상시 텔레메트리(plot/튜닝용) ──
-    debug: false                # true면 ~/telemetry 로 매 주기 현재값·nominal·headroom 발행
+    debug: true                # true면 ~/telemetry 로 매 주기 현재값·nominal·headroom 발행
     # plot할 edge를 순서대로 지정 → streams[i] 슬롯이 고정되어 인덱스가 흔들리지 않음.
     # 비우면 all-mode(발견 순서로 슬롯 예약). plot 안정성·탐색 편의를 위해 명시 권장.
     telemetry_edges:
