@@ -215,9 +215,14 @@ uint32  dropped_count # 상한 초과로 버려진 오래된 건수
 - `DYNAMIC_RATE` / `DYNAMIC_DELAY` 판정은 3장 모델.
 - 문제 레코드에 pub/transport/exec **max** 첨부(병목 위치 식별).
 
+- **추적 대상 발행 중단 = 지속 알람**: `tracked_edges`에 명시된 edge가 완전히 끊기면(count=0),
+  마진 비교와 무관하게 항상 `DYNAMIC_RATE`("발행 중단")를 낸다. 저율 tf(nominal < hz_margin)가
+  0Hz여도 마진 비교만으론 안 걸리는 허점을 막고, "안 들어오면 그게 문제"를 보장한다.
+
 ### 5.4 프레임 churn 만료
-"모든 동적 tf"를 보면 발행이 끊긴 프레임이 목록에 영구 잔류한다. 끊김 자체는 RATE 문제지만,
-일정 시간 후 **last-seen 만료로 stale 표시**(목록 무한 증가 방지).
+발행이 끊긴 프레임이 목록에 영구 잔류하면 메모리가 는다. `stream_expiry_sec` 이상 미수신 스트림은
+만료(삭제)한다. **단 `tracked_edges`에 명시된 edge는 만료 예외** — 죽어도 스트림을 유지해 알람을
+지속한다(위 "발행 중단" 지속). 비추적/all-mode 스트림만 churn 방지를 위해 만료.
 
 ### 5.5 평상시 텔레메트리 (`debug`) — plot/튜닝
 문제 스냅샷은 이진적(문제/침묵)이라 "임계에 얼마나 가까운지"가 안 보인다. `debug:=true`면 매 주기

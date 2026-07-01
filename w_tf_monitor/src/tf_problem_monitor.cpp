@@ -349,7 +349,14 @@ private:
       auto & s = it->second;
       s.count_period = 0;
       s.pub_max = s.tr_max = s.exec_max = s.total_max = s.delay_max = 0.0;
-      if (now_ns - s.last_seen_ns > expiry_ns) {it = streams_.erase(it);} else {++it;}
+      // 추적 대상(명시된 edge)은 만료하지 않는다 → 죽어도 스트림 유지해 알람 지속.
+      // (비추적/all-mode 스트림만 churn 방지 위해 만료)
+      const bool is_tracked = tracked_set_.count(s.edge) > 0;
+      if (!is_tracked && now_ns - s.last_seen_ns > expiry_ns) {
+        it = streams_.erase(it);
+      } else {
+        ++it;
+      }
     }
     pending_static_changed_.clear();
   }
@@ -374,13 +381,22 @@ private:
       if (!s.learned) {continue;}  // 학습 중엔 판정 보류
 
       const double cur_hz = s.count_period / elapsed;
-      // RATE: nominal 에서 hz_margin 이상 하락
-      if (s.nominal_hz > 0.0 && cur_hz < (s.nominal_hz - hz_margin_)) {
+      const bool tracked_mode = !tracked_set_.empty();
+      // 추적 대상이 완전히 끊기면(0건) 마진과 무관하게 알람 — "안 들어오면 그게 문제".
+      // (저율 tf는 nominal<margin이라 마진 비교만으론 0Hz여도 안 걸리는 허점 방지)
+      const bool stopped = (tracked_mode && s.count_period == 0);
+      // RATE: 발행 중단 또는 nominal 에서 hz_margin 이상 하락
+      if (stopped || (s.nominal_hz > 0.0 && cur_hz < (s.nominal_hz - hz_margin_))) {
         Problem p = make_dynamic(s, Problem::TYPE_DYNAMIC_RATE, cur_hz);
         char buf[160];
-        std::snprintf(
-          buf, sizeof(buf), "rate %.1fHz < nominal %.1f - margin %.1f",
-          cur_hz, s.nominal_hz, hz_margin_);
+        if (stopped) {
+          std::snprintf(
+            buf, sizeof(buf), "발행 중단(0Hz), 추적 대상 (nominal %.1fHz)", s.nominal_hz);
+        } else {
+          std::snprintf(
+            buf, sizeof(buf), "rate %.1fHz < nominal %.1f - margin %.1f",
+            cur_hz, s.nominal_hz, hz_margin_);
+        }
         p.detail = buf;
         cand[std::to_string(p.type) + "|" + p.id] = p;
       }
