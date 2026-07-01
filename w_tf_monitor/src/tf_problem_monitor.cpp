@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rmw/types.h"
 #include "tf2/buffer_core.h"
@@ -137,6 +138,8 @@ public:
     debug_ = declare_parameter<bool>("debug", false);
     telemetry_edges_ = declare_parameter<std::vector<std::string>>(
       "telemetry_edges", std::vector<std::string>{});
+    diagnostics_ = declare_parameter<bool>("diagnostics", true);
+    hw_id_ = declare_parameter<std::string>("diagnostics_hardware_id", "");
 
     buffer_active_ = !static_relations_.empty();  // static 관계 없으면 버퍼 적재 생략(리소스)
 
@@ -162,6 +165,10 @@ public:
     pub_dynamic_ = create_publisher<M::TfProblemSet>("~/dynamic_tf", latched);
     if (debug_) {
       pub_telemetry_ = create_publisher<M::TfTelemetry>("~/telemetry", rclcpp::QoS(10));
+    }
+    if (diagnostics_) {
+      pub_diag_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+        "/diagnostics", rclcpp::QoS(10));
     }
 
     srv_history_ = create_service<w_tf_monitor_msgs::srv::GetProblemHistory>(
@@ -342,6 +349,7 @@ private:
     publish_set(pub_dynamic_, Cat::Dynamic, now_ns);
 
     if (debug_ && pub_telemetry_) {publish_telemetry(now_ns, elapsed);}
+    if (diagnostics_ && pub_diag_) {publish_diagnostics(now_ns, elapsed);}
 
     // 주기 누적 리셋 + churn 만료
     const int64_t expiry_ns = static_cast<int64_t>(stream_expiry_sec_ * 1e9);
@@ -390,6 +398,7 @@ private:
         Problem p = make_dynamic(s, Problem::TYPE_DYNAMIC_RATE, cur_hz);
         char buf[160];
         if (stopped) {
+          p.severity = Problem::SEV_ERROR;  // 추적 critical tf의 완전 중단 = ERROR
           std::snprintf(
             buf, sizeof(buf), "발행 중단(0Hz), 추적 대상 (nominal %.1fHz)", s.nominal_hz);
         } else {
@@ -679,6 +688,92 @@ private:
     pub_telemetry_->publish(msg);
   }
 
+  // ───────────────────────── diagnostics ─────────────────────────
+  static std::string fmt(double v)
+  {
+    char b[32]; std::snprintf(b, sizeof(b), "%.3f", v); return b;
+  }
+  static diagnostic_msgs::msg::KeyValue kv(const std::string & k, const std::string & v)
+  {
+    diagnostic_msgs::msg::KeyValue x; x.key = k; x.value = v; return x;
+  }
+  static uint8_t sev_to_level(uint8_t sev)
+  {
+    using DS = diagnostic_msgs::msg::DiagnosticStatus;
+    return (sev == Problem::SEV_ERROR) ? DS::ERROR : DS::WARN;
+  }
+
+  void publish_diagnostics(int64_t now_ns, double elapsed)
+  {
+    using DS = diagnostic_msgs::msg::DiagnosticStatus;
+    diagnostic_msgs::msg::DiagnosticArray arr;
+    arr.header.stamp = rclcpp::Time(now_ns);
+    const std::string P = "tf_monitor";
+
+    // 카테고리 롤업: 활성 문제의 최악 레벨 + 개수
+    struct Roll {uint8_t lvl {DS::OK}; uint32_t active {0};};
+    std::unordered_map<int, Roll> roll;
+    for (const auto & [k, rec] : reg_) {
+      if (!rec.p.active) {continue;}
+      auto & r = roll[static_cast<int>(cat_of(rec.p.type))];
+      r.active++;
+      r.lvl = std::max(r.lvl, sev_to_level(rec.p.severity));
+    }
+    auto make_cat = [&](Cat c, const char * label) {
+      DS s; s.name = P + ": " + label; s.hardware_id = hw_id_;
+      const auto it = roll.find(static_cast<int>(c));
+      const uint32_t active = (it != roll.end()) ? it->second.active : 0;
+      s.level = (it != roll.end()) ? it->second.lvl : DS::OK;
+      s.message = active ? (std::to_string(active) + " active") : "OK";
+      s.values.push_back(kv("active", std::to_string(active)));
+      s.values.push_back(kv("total", std::to_string(total_[c])));
+      arr.status.push_back(s);
+    };
+    make_cat(Cat::Collision, "Collision");
+    make_cat(Cat::Static, "Static");
+    make_cat(Cat::Dynamic, "Dynamic");
+
+    // tracked edge별 고정 행
+    for (const auto & edge : tracked_edges_) {
+      DS s; s.name = P + ": " + edge; s.hardware_id = hw_id_;
+      uint8_t lvl = DS::OK; std::string msg = "OK";
+      for (const auto & [k, rec] : reg_) {
+        if (rec.p.active && rec.p.edge == edge && cat_of(rec.p.type) == Cat::Dynamic) {
+          const uint8_t l = sev_to_level(rec.p.severity);
+          if (l >= lvl) {lvl = l; msg = rec.p.detail;}
+        }
+      }
+      s.level = lvl;
+      const StreamStat * st = find_stream_for_edge(edge);
+      if (st) {
+        const double hz = st->count_period / elapsed;
+        if (lvl == DS::OK) {char b[48]; std::snprintf(b, sizeof(b), "%.1f Hz", hz); msg = b;}
+        s.values.push_back(kv("current_hz", fmt(hz)));
+        s.values.push_back(kv("nominal_hz", fmt(st->nominal_hz)));
+        s.values.push_back(kv("delay_max_ms", fmt(st->delay_max)));
+        s.values.push_back(kv("present", st->count_period > 0 ? "true" : "false"));
+        s.values.push_back(kv("learned", st->learned ? "true" : "false"));
+      } else {
+        if (lvl == DS::OK) {msg = "no stream yet";}
+        s.values.push_back(kv("present", "false"));
+      }
+      s.message = msg;
+      arr.status.push_back(s);
+    }
+
+    // Self 하트비트: 갱신 끊기면 aggregator가 STALE → 모니터 사망 감지
+    {
+      DS s; s.name = P + ": Self"; s.hardware_id = hw_id_;
+      s.level = DS::OK; s.message = "alive";
+      s.values.push_back(kv("uptime_sec", fmt((now_ns - node_start_ns_) / 1e9)));
+      s.values.push_back(kv("streams", std::to_string(streams_.size())));
+      s.values.push_back(kv("report_period_sec", fmt(report_period_sec_)));
+      arr.status.push_back(s);
+    }
+
+    pub_diag_->publish(arr);
+  }
+
   // ───────────────────────── 서비스 ─────────────────────────
   void on_history(
     const std::shared_ptr<w_tf_monitor_msgs::srv::GetProblemHistory::Request> req,
@@ -729,6 +824,8 @@ private:
   bool debug_ {false};
   std::vector<std::string> telemetry_edges_;
   std::vector<std::string> telemetry_slots_;
+  bool diagnostics_ {true};
+  std::string hw_id_;
 
   rclcpp::Clock clock_ {RCL_SYSTEM_TIME};
   int64_t node_start_ns_ {0};
@@ -737,6 +834,7 @@ private:
   rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr sub_tf_, sub_static_;
   rclcpp::Publisher<M::TfProblemSet>::SharedPtr pub_collision_, pub_static_, pub_dynamic_;
   rclcpp::Publisher<M::TfTelemetry>::SharedPtr pub_telemetry_;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pub_diag_;
   rclcpp::Service<w_tf_monitor_msgs::srv::GetProblemHistory>::SharedPtr srv_history_;
   rclcpp::TimerBase::SharedPtr gid_timer_, report_timer_;
 

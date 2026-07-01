@@ -1,0 +1,14 @@
+# diagnostic_aggregator 분석기 설정 — tf_problem_monitor 의 /diagnostics 를 "TF" 그룹으로 묶는다.
+# 사용:
+#   ros2 run diagnostic_aggregator aggregator_node --ros-args \
+#     --params-file <이 파일>
+#   ros2 run rqt_robot_monitor rqt_robot_monitor   # /diagnostics_agg 트리에서 TF 확인
+analyzers:
+  ros__parameters:
+    path: Robot
+    tf:
+      type: diagnostic_aggregator/GenericAnalyzer
+      path: TF
+      startswith: ["tf_monitor"]   # "tf_monitor: ..." 상태 전부 이 그룹으로
+      timeout: 5.0                 # report_period(기본 2s)보다 크게 → STALE 오탐 방지.
+                                   # 이 시간 넘게 갱신 없으면 STALE = 모니터 사망 감지(Self 포함)

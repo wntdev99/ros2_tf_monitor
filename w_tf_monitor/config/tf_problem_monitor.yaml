@@ -46,6 +46,10 @@ tf_problem_monitor:
       - "odom->base_footprint"
       - "map->odom"
 
+    # ── 표준 헬스 스택 연동 ──
+    diagnostics: true           # /diagnostics(DiagnosticArray) 발행 → rqt_robot_monitor/aggregator
+    diagnostics_hardware_id: "" # DiagnosticStatus.hardware_id (선택)
+
     # ── 기타 ──
     clock:
       offset_correction: true   # 표시용 transport 보정(min(t2-t1)). 판정엔 상쇄로 불요

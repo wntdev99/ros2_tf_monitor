@@ -263,13 +263,25 @@ clock:
   offset_correction: true         # 표시 전용(판정엔 상쇄로 불요)
 history:
   capacity: 256                   # 서비스 이력 링버퍼 상한
+debug: false                       # ~/telemetry 발행(plot/튜닝)
+diagnostics: true                  # /diagnostics 발행(표준 헬스 스택)
+diagnostics_hardware_id: ""
 ```
 
 ---
 
-## 7. 미해결/후속 (구현 단계에서 다룸)
-- 리소스: 단일 스레드 executor에서 `popen(ss)` 블로킹 제거(MultiThreadedExecutor+콜백그룹 또는
-  `/proc/net/tcp` 직접 파싱). 메시지당 힙 할당(gid hex/edge key) 캐시화. streams_/pubs_ 만료.
-- diagnostics(`diagnostic_aggregator`) 연동 — **최후 구현**.
-- 안전 반응용 경량 워치독(50–100ms) 및 자기 생존 하트비트 — 별도 논의.
+## 6.5 diagnostics 연동 (구현 완료)
+리치 토픽과 별개로 `diagnostic_msgs/DiagnosticArray`를 `/diagnostics`에 매 주기 발행(`report()` 안에서
+직접 구성, 추가 의존성 없음, 매 주기 발행이 곧 하트비트). 상태 이름 고정으로 aggregator/rqt 트리 안정:
+- `tf_monitor: Collision/Static/Dynamic` — 카테고리 롤업(최악 레벨 + 활성/누적 수)
+- `tf_monitor: <edge>` — tracked_edges 마다 고정 행(OK시 hz, 문제시 사유). 완전 중단=ERROR, 저하=WARN.
+- `tf_monitor: Self` — 하트비트(끊기면 aggregator STALE = 모니터 사망 감지).
+- 레벨 매핑: SEV_WARN→WARN(1), SEV_ERROR→ERROR(2), 갱신 끊김→STALE(3, aggregator).
+- analyzer config: `config/tf_diagnostics_analyzers.yaml`(startswith "tf_monitor", timeout 5s).
+
+---
+
+## 7. 미해결/후속
+- 리소스(기존 `tf_monitor_node` 한정): `popen(ss)` 블로킹 제거 등. (본 노드는 ss 미사용·리소스 반영 완료)
+- 안전 반응용 경량 워치독(50–100ms) — 별도 논의(diagnostics Self + STALE로 1차 생존감지는 확보).
 - 실환경(.201/.202) 통합 검증 + 시간동기(chrony/PTP).

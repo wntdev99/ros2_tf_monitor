@@ -53,6 +53,7 @@ ament_target_dependencies(tf_problem_monitor
   tf2
   tf2_msgs
   geometry_msgs
+  diagnostic_msgs
   rmw)
 
 install(TARGETS tf_monitor_node tf_probe tf_problem_monitor

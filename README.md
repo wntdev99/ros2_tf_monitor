@@ -106,6 +106,7 @@ ros2 run w_tf_monitor tf_problem_monitor --ros-args --params-file <config>.yaml
 | `~/static_tf` | `TfProblemSet` | static 관계 LOST / MISSING / CHANGED |
 | `~/dynamic_tf` | `TfProblemSet` | 동적 tf 발행률 저하 / 지연 초과 |
 | `~/get_problem_history` | `GetProblemHistory`(srv) | 해제분 포함 이력 조회(type/edge 필터) |
+| `/diagnostics` | `DiagnosticArray` | 표준 헬스 스택 연동(rqt_robot_monitor·aggregator) — `diagnostics:=true`(기본) |
 
 **스냅샷 의미론**: 각 토픽은 매 주기 **현재 활성 문제 전체**를 배열(`problems[]`)로 1건 발행(latched).
 메시지 하나 = 완전한 현재 상태. `header.stamp`가 곧 **하트비트**(갱신 멈추면 모니터 사망).
@@ -183,6 +184,24 @@ ros2 run w_tf_monitor tf_config_gen.py 2>/dev/null > tf_edges.yaml   # 로그 �
 ```
 동적/정적 edge를 분류해 `dynamic_tf.tracked_edges`(관측 hz 주석 포함)·`static_tf.relations`·
 `telemetry_edges` 블록으로 출력하고 종료한다. hz는 관측창 기반 근사치(주석)다.
+
+### 표준 헬스 스택 연동 (`/diagnostics`)
+
+리치 토픽(TfProblemSet·telemetry)과 별개로, 표준 `diagnostic_msgs/DiagnosticArray`를 `/diagnostics`에
+매 주기 발행한다(`diagnostics:=true` 기본). rqt_robot_monitor·diagnostic_aggregator·상위 감독 노드가
+그대로 소비한다. 상태 이름은 **고정**(aggregator/rqt 트리 안정):
+
+- `tf_monitor: Collision` / `: Static` / `: Dynamic` — 카테고리 롤업(최악 레벨 + 활성/누적 수)
+- `tf_monitor: <edge>` — **tracked_edges 마다 고정 행**. OK면 "50.0 Hz", 문제면 사유(예: "발행 중단").
+  critical tf 완전 중단은 **ERROR**, 단순 rate 저하/지연은 WARN.
+- `tf_monitor: Self` — 하트비트. 갱신이 끊기면 aggregator가 **STALE** 부여 → 모니터 사망 감지.
+
+```bash
+# aggregator + rqt 로 "TF" 그룹 보기 (analyzer config 동봉)
+ros2 run diagnostic_aggregator aggregator_node --ros-args \
+  --params-file $(ros2 pkg prefix w_tf_monitor)/share/w_tf_monitor/config/tf_diagnostics_analyzers.yaml
+ros2 run rqt_robot_monitor rqt_robot_monitor
+```
 
 ### 판정 모델 — 학습 nominal로부터의 절대 편차
 
