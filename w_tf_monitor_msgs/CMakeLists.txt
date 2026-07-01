@@ -7,12 +7,6 @@ find_package(builtin_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
-  msg/TfMonitorSummary.msg
-  msg/TfStreamDiag.msg
-  msg/TfLookupDiag.msg
-  msg/SocketDiag.msg
-  msg/TfAnomalyEvent.msg
-  msg/TfMonitorReport.msg
   msg/TfProbeSample.msg
   msg/TfProblem.msg
   msg/TfProblemSet.msg

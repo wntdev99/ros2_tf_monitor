@@ -17,21 +17,6 @@ find_package(geometry_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(rmw REQUIRED)
 
-add_executable(tf_monitor_node
-  src/main.cpp
-  src/tf_monitor_node.cpp)
-target_include_directories(tf_monitor_node PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>)
-ament_target_dependencies(tf_monitor_node
-  rclcpp
-  w_tf_monitor_msgs
-  tf2
-  tf2_msgs
-  geometry_msgs
-  diagnostic_msgs
-  rmw)
-
 add_executable(tf_probe src/tf_probe.cpp)
 target_include_directories(tf_probe PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -56,7 +41,7 @@ ament_target_dependencies(tf_problem_monitor
   diagnostic_msgs
   rmw)
 
-install(TARGETS tf_monitor_node tf_probe tf_problem_monitor
+install(TARGETS tf_probe tf_problem_monitor
   DESTINATION lib/${PROJECT_NAME})
 
 install(PROGRAMS scripts/tf_config_gen.py

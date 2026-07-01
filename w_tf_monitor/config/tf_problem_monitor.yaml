@@ -5,6 +5,8 @@ tf_problem_monitor:
     tf_topic: "/tf"
     tf_static_topic: "/tf_static"
     qos_depth: 100              # /tf publisher 의 KEEP_LAST 깊이와 일치
+    tf_reliability: "reliable"  # /tf 구독 reliability: reliable|best_effort.
+                                # 발행자가 best_effort면 여기도 best_effort여야 수신됨(RMW 무관)
     report_period_sec: 2.0      # 스냅샷(=하트비트) 발행 주기
 
     # ── 충돌 (같은 주기 내 동일 edge를 2+ GID가 발행) ──

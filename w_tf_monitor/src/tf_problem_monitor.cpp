@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -134,6 +135,9 @@ public:
     offset_correction_ = declare_parameter<bool>("clock.offset_correction", true);
     history_capacity_ = static_cast<size_t>(declare_parameter<int>("history.capacity", 256));
     stream_expiry_sec_ = declare_parameter<double>("stream_expiry_sec", 60.0);
+    // (A) RMW 이식성: /tf reliability 파라미터화. best_effort로 tf를 내보내는 셋업 대응.
+    // 기본 reliable(tf2 관례). 구독 reliability는 발행자와 호환돼야 데이터를 받는다.
+    tf_reliability_ = declare_parameter<std::string>("tf_reliability", "reliable");
 
     debug_ = declare_parameter<bool>("debug", false);
     telemetry_edges_ = declare_parameter<std::vector<std::string>>(
@@ -143,10 +147,11 @@ public:
 
     buffer_active_ = !static_relations_.empty();  // static 관계 없으면 버퍼 적재 생략(리소스)
 
-    auto tf_qos = rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(depth)))
-      .reliable().durability_volatile();
+    auto tf_qos = rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(depth)));
+    tf_qos.durability_volatile();
+    if (tf_reliability_ == "best_effort") {tf_qos.best_effort();} else {tf_qos.reliable();}
     auto static_qos = rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(depth)))
-      .reliable().transient_local();
+      .reliable().transient_local();  // static은 latched 필요 → transient_local reliable 고정
     auto latched = rclcpp::QoS(1).reliable().transient_local();
 
     sub_tf_ = create_subscription<tf2_msgs::msg::TFMessage>(
@@ -222,6 +227,10 @@ private:
     const int64_t t2 = ri.received_timestamp;
     const std::string gid = gid_hex(ri.publisher_gid);
     const bool latched_backlog = (t1 > 0 && t1 < node_start_ns_);
+
+    // (B) RMW 이식성: source/received timestamp 지원 여부 감지.
+    // 값이 오면 지연 지표(transport/delay) 사용 가능 → 표식. 미지원 RMW는 0이라 자동 비활성.
+    if (t1 > 0 && t2 > 0) {latency_available_ = true;}
 
     // 오프셋 추정용: 최소 (t2 - t1) 추적 (표시 보정 전용)
     if (!latched_backlog && t1 > 0 && t2 > 0) {
@@ -335,6 +344,16 @@ private:
     if (elapsed <= 0.0) {elapsed = report_period_sec_;}
     last_report_ns_ = now_ns;
 
+    // (B) 워밍업 지났는데도 타임스탬프가 안 오면 1회 안내 — 지연 지표만 비활성, 나머지는 정상
+    const bool warmed_up = (now_ns - node_start_ns_) >= static_cast<int64_t>(warmup_sec_ * 1e9);
+    if (warmed_up && !latency_available_ && !latency_warned_) {
+      latency_warned_ = true;
+      RCLCPP_WARN(
+        get_logger(),
+        "이 RMW는 source/received timestamp를 제공하지 않습니다 → transport/delay 지표 비활성. "
+        "rate/collision/static 판정은 정상 동작합니다.");
+    }
+
     // 이번 주기 후보 (key = type|id)
     std::unordered_map<std::string, Problem> cand;
 
@@ -445,20 +464,26 @@ private:
   void detect_collision(int64_t /*now_ns*/, std::unordered_map<std::string, Problem> & cand)
   {
     // edge → 이번 주기 활성 (gid,node) 모음
-    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> by_edge;
+    // 노드명 기준 그룹화: 같은 노드가 여러 GID(publisher)로 내도 충돌 아님.
+    // 서로 "다른 노드"가 같은 edge를 낼 때만 권한 충돌. (노드명 미해결 시 gid를 정체성으로)
+    std::unordered_map<std::string, std::map<std::string, std::string>> by_edge;  // edge→{id→표시}
     for (auto & [key, s] : streams_) {
       if (s.count_period == 0) {continue;}
-      by_edge[s.edge].emplace_back(s.gid, s.node);
+      const bool known = (!s.node.empty() && s.node != "(unknown)");
+      // 노드명을 알면 그것을 정체성·표시로(짧은 GID는 RMW에 따라 비변별적이라 혼란).
+      // 미해결이면 gid로 구분.
+      const std::string identity = known ? s.node : ("gid:" + s.gid.substr(0, 8));
+      by_edge[s.edge][identity] = identity;
     }
-    for (auto & [edge, list] : by_edge) {
-      if (list.size() < 2) {continue;}  // 같은 주기 내 2개 이상 GID = 충돌
+    for (auto & [edge, authorities] : by_edge) {
+      if (authorities.size() < 2) {continue;}  // 서로 다른 발행 주체 2개 이상 = 충돌
       Problem p;
       p.id = edge;
       p.type = Problem::TYPE_COLLISION;
       p.severity = Problem::SEV_ERROR;
       p.edge = edge;
-      for (auto & [g, n] : list) {p.nodes.push_back(n + "(" + g.substr(0, 8) + ")");}
-      p.detail = std::to_string(list.size()) + "개 발행자가 동일 edge 발행";
+      for (auto & [id, disp] : authorities) {p.nodes.push_back(disp);}
+      p.detail = std::to_string(authorities.size()) + "개 노드가 동일 edge 발행";
       cand[std::to_string(p.type) + "|" + p.id] = p;
     }
   }
@@ -491,14 +516,26 @@ private:
         // (a) 직접 static edge: 공급자 GID 중 살아있는 게 하나라도 있나
         bool any_live = false;
         for (const auto & g : pit->second) {if (live.count(g)) {any_live = true; break;}}
-        if (!any_live) {  // 한 번 공급됐으나 공급자 전멸 → LOST
+        // (경량 C) 매칭 신뢰: 공급자 GID가 그래프 live 집합에 잡힌 적이 있으면
+        // 이 RMW에서 msg-info GID ↔ 그래프 GID 매칭이 동작함을 확인 → liveness LOST 신뢰.
+        if (any_live) {gid_liveness_trusted_ = true; continue;}     // 살아있음 = OK
+        if (gid_liveness_trusted_) {                                // 신뢰됨 → 진짜 전멸 = LOST
           Problem p;
           p.id = rel; p.type = Problem::TYPE_STATIC_LOST; p.severity = Problem::SEV_ERROR;
           p.edge = rel;
           p.detail = "static 공급자 전멸(새 노드는 이 관계를 못 받음)";
           cand[std::to_string(p.type) + "|" + p.id] = p;
+          continue;
         }
-        continue;
+        // GID 매칭이 이 RMW에서 검증 안 됨 → liveness LOST 오탐 방지, 아래 canTransform 폴백으로.
+        if (!gid_untrust_warned_) {
+          gid_untrust_warned_ = true;
+          RCLCPP_WARN(
+            get_logger(),
+            "이 RMW에서 발행자 GID 매칭이 확인되지 않아 static LOST(liveness)를 보류하고 "
+            "canTransform 폴백을 씁니다(오탐 방지).");
+        }
+        // fall through to fallback below
       }
 
       // 직접 공급자 없음 → 다홉(chain)일 수 있으니 버퍼 canTransform 폴백.
@@ -768,6 +805,8 @@ private:
       s.values.push_back(kv("uptime_sec", fmt((now_ns - node_start_ns_) / 1e9)));
       s.values.push_back(kv("streams", std::to_string(streams_.size())));
       s.values.push_back(kv("report_period_sec", fmt(report_period_sec_)));
+      s.values.push_back(kv("latency_available", latency_available_ ? "true" : "false"));
+      s.values.push_back(kv("static_liveness_trusted", gid_liveness_trusted_ ? "true" : "false"));
       arr.status.push_back(s);
     }
 
@@ -826,6 +865,13 @@ private:
   std::vector<std::string> telemetry_slots_;
   bool diagnostics_ {true};
   std::string hw_id_;
+  std::string tf_reliability_ {"reliable"};
+
+  // RMW 이식성 상태 플래그
+  bool latency_available_ {false};   // (B) source/received timestamp 수신 여부
+  bool latency_warned_ {false};
+  bool gid_liveness_trusted_ {false}; // (C) msg-info GID ↔ 그래프 GID 매칭 확인됨
+  bool gid_untrust_warned_ {false};
 
   rclcpp::Clock clock_ {RCL_SYSTEM_TIME};
   int64_t node_start_ns_ {0};
